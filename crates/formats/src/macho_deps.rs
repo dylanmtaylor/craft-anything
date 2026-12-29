@@ -5,7 +5,7 @@
 
 use crate::FormatError;
 use crate::bytes::Reader;
-use crate::macho::{cpu_name, fat_slices, load_command_name};
+use crate::macho::{cpu_name, fat_slices, load_command_min_size, load_command_name};
 use serde::Serialize;
 use serde_json::{Value as Json, json};
 
@@ -35,6 +35,10 @@ pub struct DylibRef {
     pub name: String,
     pub current_version: String,
     pub compatibility_version: String,
+    /// All that the command's flags say, when it has some: weak, reexport, upward, and delayed for a
+    /// library whose initializers don't run at launch.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<&'static str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -54,6 +58,8 @@ pub struct Encryption {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SectionRef {
+    /// The low byte of the section flags describes its storage type.
+    pub section_type: u8,
     pub segname: String,
     pub sectname: String,
     pub addr: u64,
@@ -331,31 +337,54 @@ pub fn parse_thin(data: &[u8]) -> Result<MachoDeps, FormatError> {
         out.warnings.push(format!("{ncmds} load commands; reading the first {MAX_CMDS}"));
     }
     for index in 0..ncmds.min(MAX_CMDS) {
+        if pos.checked_add(8).is_none_or(|end| end > limit) {
+            out.warnings.push(format!("load command {index} header runs past sizeofcmds; stopped"));
+            break;
+        }
         let (Some(cmd), Some(size)) = (e.u32(pos), e.u32(pos + 4)) else {
             out.warnings.push(format!("load command {index} is cut short"));
             break;
         };
         let sz = size as usize;
-        if sz < 8 || pos.saturating_add(sz) > data.len() {
+        if sz < 8 {
             out.warnings.push(format!("load command {index} has a bad size {size}; stopped"));
             break;
         }
+        let Some(end) = pos.checked_add(sz).filter(|&end| end <= limit) else {
+            out.warnings.push(format!("load command {index} runs past sizeofcmds; stopped"));
+            break;
+        };
+        let name = extra_name(cmd);
+        let minimum = load_command_min_size(cmd);
+        if sz < minimum {
+            out.warnings.push(format!("load command {index} ({name}) needs at least {minimum} bytes; skipped its fields"));
+            out.commands.push(LoadCommand { index, cmd: name, offset: pos, size, detail: json!({"error": "fixed command fields are cut short"}) });
+            pos = end;
+            continue;
+        }
+        let e = E { r: Reader::new(data.get(..end).unwrap_or(&[])), be };
         let str_at = |field: usize| -> Option<String> {
             let o = e.u32(pos + field)? as usize;
-            if o < 8 || o >= sz {
+            if o < minimum || o >= sz {
                 return None;
             }
-            e.r.cstr(pos + o, sz - o)
+            Some(std::ffi::CStr::from_bytes_until_nul(e.r.slice(pos + o, sz - o)?).ok()?.to_string_lossy().into_owned())
         };
         let dylib = |kind: &'static str| -> Option<DylibRef> {
+            // Since macOS 15 the load and weak commands can have flags (`dylib_use_command` in
+            // <mach-o/loader.h>): the timestamp is then a marker, and the name comes after them.
+            let flagged = matches!(cmd, 0xc | 0x8000_0018) && e.u32(pos + 8) == Some(28) && e.u32(pos + 12) == Some(0x1a74_1800);
+            let flags = e.u32(pos + 24).filter(|_| flagged).unwrap_or(0);
+            let options: Vec<_> =
+                [(1, "weak"), (2, "reexport"), (4, "upward"), (8, "delayed")].into_iter().filter(|(bit, _)| flags & bit != 0).map(|(_, name)| name).collect();
             Some(DylibRef {
-                kind,
+                kind: ["weak", "reexport", "upward"].into_iter().find(|kind| options.contains(kind)).unwrap_or(kind),
                 name: str_at(8)?,
                 current_version: version(e.u32(pos + 16).unwrap_or(0)),
                 compatibility_version: version(e.u32(pos + 20).unwrap_or(0)),
+                options,
             })
         };
-        let name = extra_name(cmd);
         let detail = match cmd {
             0xc | 0x20 | 0x8000_0018 | 0x8000_001f | 0x8000_0023 => {
                 let kind = match cmd {
@@ -367,7 +396,10 @@ pub fn parse_thin(data: &[u8]) -> Result<MachoDeps, FormatError> {
                 };
                 match dylib(kind) {
                     Some(d) => {
-                        let j = json!({"name": d.name, "current_version": d.current_version, "compatibility_version": d.compatibility_version});
+                        let mut j = json!({"name": d.name, "current_version": d.current_version, "compatibility_version": d.compatibility_version});
+                        if !d.options.is_empty() {
+                            j["options"] = json!(d.options);
+                        }
                         out.dylibs.push(d);
                         j
                     }
@@ -415,7 +447,11 @@ pub fn parse_thin(data: &[u8]) -> Result<MachoDeps, FormatError> {
             }
             0x32 => {
                 let ntools = e.u32(pos + 20).unwrap_or(0) as usize;
-                let tools: Vec<String> = (0..ntools.min(32))
+                let complete = (sz - 24) / 8;
+                if ntools > complete {
+                    out.warnings.push(format!("load command {index} build tools are cut short"));
+                }
+                let tools: Vec<String> = (0..ntools.min(32).min(complete))
                     .filter_map(|i| {
                         let t = e.u32(pos + 24 + i * 8)?;
                         let v = e.u32(pos + 28 + i * 8)?;
@@ -497,9 +533,13 @@ pub fn parse_thin(data: &[u8]) -> Result<MachoDeps, FormatError> {
                 let initprot = e.u32(pos + prot_o).unwrap_or(0);
                 let nsects = e.u32(pos + ns_o).unwrap_or(0) as usize;
                 let mut names = Vec::new();
-                for i in 0..nsects.min(256) {
+                let complete = (sz - sh) / shsize;
+                if nsects > complete {
+                    out.warnings.push(format!("load command {index} section headers are cut short"));
+                }
+                for i in 0..nsects.min(256).min(complete) {
                     let o = pos + sh + i * shsize;
-                    if o + shsize > pos + sz || out.sections.len() >= MAX_SECTIONS {
+                    if out.sections.len() >= MAX_SECTIONS {
                         break;
                     }
                     let (addr, size, offset) = if wide {
@@ -508,6 +548,7 @@ pub fn parse_thin(data: &[u8]) -> Result<MachoDeps, FormatError> {
                         (e.u32(o + 32).map(u64::from), e.u32(o + 36).map(u64::from), e.u32(o + 40))
                     };
                     let s = SectionRef {
+                        section_type: (e.u32(o + if wide { 64 } else { 56 }).unwrap_or(0) & 0xff) as u8,
                         segname: e.r.cstr(o + 16, 16).unwrap_or_default(),
                         sectname: e.r.cstr(o, 16).unwrap_or_default(),
                         addr: addr.unwrap_or(0),
@@ -529,13 +570,7 @@ pub fn parse_thin(data: &[u8]) -> Result<MachoDeps, FormatError> {
             _ => Json::Null,
         };
         out.commands.push(LoadCommand { index, cmd: name, offset: pos, size, detail });
-        pos = match pos.checked_add(sz) {
-            Some(p) => p,
-            None => break,
-        };
-    }
-    if pos > limit {
-        out.warnings.push("load commands run past sizeofcmds".into());
+        pos = end;
     }
     Ok(out)
 }
@@ -544,6 +579,11 @@ impl MachoDeps {
     /// The file bytes of a section, by segment and section name.
     pub fn section_bytes<'a>(&self, data: &'a [u8], seg: &str, sect: &str) -> Option<&'a [u8]> {
         let s = self.sections.iter().find(|s| s.segname == seg && s.sectname == sect)?;
+        // S_ZEROFILL, S_GB_ZEROFILL and S_THREAD_LOCAL_ZEROFILL have
+        // virtual storage but no corresponding range in the file.
+        if matches!(s.section_type, 0x1 | 0xc | 0x12) {
+            return None;
+        }
         let off = s.offset as usize;
         data.get(off..off.checked_add(usize::try_from(s.size).ok()?)?)
     }
@@ -553,6 +593,19 @@ impl MachoDeps {
 mod tests {
     use super::*;
     use craft_anything_testkit::apple as fx;
+
+    #[test]
+    fn zero_fill_sections_have_no_bytes_in_the_file() {
+        for flags in [0x1_u32, 0xc, 0x12] {
+            let mut image = fx::macho_min(fx::CPU_ARM64, 2, &[], &[("__bss", b"data")]);
+            // 64-bit Mach header, segment command, then the first section.
+            let section = 32 + 72;
+            image[section + 48..section + 52].copy_from_slice(&0_u32.to_le_bytes());
+            image[section + 64..section + 68].copy_from_slice(&flags.to_le_bytes());
+            let layout = parse_thin(&image).unwrap();
+            assert_eq!(layout.section_bytes(&image, "__TEXT", "__bss"), None);
+        }
+    }
 
     #[test]
     fn reads_load_commands() {
@@ -577,6 +630,35 @@ mod tests {
         let d = parse_thin(&plist).unwrap();
         let b = d.section_bytes(&plist, "__TEXT", "__info_plist").unwrap();
         assert!(b.starts_with(b"<?xml"));
+    }
+
+    /// The linker writes a library with more than one option, or a delayed one, as an ordinary or a
+    /// weak command with flags.
+    #[test]
+    fn a_library_command_with_flags_says_what_they_mean() {
+        let library = |cmd: u32, name_at: u32, timestamp: u32, flags: u32| {
+            let words = [cmd, 48, name_at, timestamp, 0x1_0000, 0x1_0000];
+            let mut c: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            c.resize(name_at as usize, 0);
+            if name_at == 28 {
+                c[24..].copy_from_slice(&flags.to_le_bytes());
+            }
+            c.extend(b"/lib/libup.dylib");
+            c.resize(48, 0);
+            let image = parse_thin(&fx::macho_min(fx::CPU_ARM64, 2, &[c], &[])).unwrap();
+            let listed = image.commands[0].detail.get("options").cloned().unwrap_or(json!([]));
+            assert_eq!((image.dylibs[0].name.as_str(), json!(image.dylibs[0].options)), ("/lib/libup.dylib", listed));
+            (image.dylibs[0].kind, image.dylibs[0].options.clone())
+        };
+        const MARKER: u32 = 0x1a74_1800;
+        assert_eq!(library(0xc, 28, MARKER, 2 | 4), ("reexport", vec!["reexport", "upward"]));
+        assert_eq!(library(0xc, 28, MARKER, 8), ("load", vec!["delayed"]));
+        assert_eq!(library(0x8000_0018, 28, MARKER, 1 | 4), ("weak", vec!["weak", "upward"]));
+        // Weak comes first: a program starts without such a library.
+        assert_eq!(library(0xc, 28, MARKER, 1 | 2), ("weak", vec!["weak", "reexport"]));
+        // Without the marker, or where the name starts, these bytes aren't flags.
+        assert_eq!(library(0xc, 28, 2, 2 | 4), ("load", vec![]));
+        assert_eq!(library(0xc, 24, MARKER, 0), ("load", vec![]));
     }
 
     #[test]

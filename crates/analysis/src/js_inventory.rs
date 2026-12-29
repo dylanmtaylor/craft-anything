@@ -3,10 +3,10 @@
 
 use crate::js_app::Cancelled;
 use craft_anything_evidence::sha256_hex;
-use craft_anything_formats::{asar, java_class, zip};
+use craft_anything_formats::{asar, is_zip_behind_script, java_class, zip};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Copy)]
 pub struct InvLimits {
@@ -62,6 +62,7 @@ pub struct Inventory {
     pub containers: Vec<Value>,
     pub contradictions: Vec<Value>,
     pub truncated: bool,
+    pub unopened_nested: usize,
     pub hashed_bytes: u64,
 }
 
@@ -106,7 +107,7 @@ pub fn sniff_kind(bytes: &[u8], name: &str) -> &'static str {
     if starts(b"dex\n") {
         return "dex";
     }
-    if zip::looks_like_zip(bytes) {
+    if zip::looks_like_zip(bytes) || is_zip_behind_script(bytes) {
         return match lower.rsplit('.').next().unwrap_or("") {
             "apk" | "aab" | "xapk" => "apk",
             "ipa" => "ipa",
@@ -280,8 +281,10 @@ impl<'c> Inventorier<'c> {
         if archive {
             if depth >= self.limits.max_depth {
                 self.note_last("nested archive not opened: depth limit");
+                self.inv.unopened_nested = self.inv.unopened_nested.saturating_add(1);
             } else if bytes.len() as u64 > self.limits.max_nested_bytes {
                 self.note_last("nested archive not opened: too large");
+                self.inv.unopened_nested = self.inv.unopened_nested.saturating_add(1);
             } else {
                 self.add_archive(&format!("{path}!/"), bytes, kind, depth + 1)?;
             }
@@ -399,6 +402,15 @@ impl<'c> Inventorier<'c> {
     }
 }
 
+/// Whether `inv` has a file at a path, or an archive around it, that couldn't be read, so nothing is
+/// known of it on that side.
+fn unread_in(inv: &Inventory) -> impl Fn(&str) -> bool {
+    let files: BTreeSet<&str> = inv.entries.iter().filter(|e| e.kind == "unread").map(|e| e.path.as_str()).collect();
+    let archives = inv.containers.iter().filter(|c| c["error"].is_string()).filter_map(|c| c["path"].as_str()?.strip_suffix("!/"));
+    let archives: BTreeSet<&str> = files.iter().copied().chain(archives).collect();
+    move |path| files.contains(path) || path.match_indices("!/").any(|(at, _)| path.get(..at).is_some_and(|archive| archives.contains(archive)))
+}
+
 /// Compare two inventories by path and content.
 pub fn compare_inventories(l: &Inventory, r: &Inventory, max_rows: usize) -> Value {
     let lm: BTreeMap<&str, &InvEntry> = l.entries.iter().filter(|e| e.sha256.is_some()).map(|e| (e.path.as_str(), e)).collect();
@@ -411,12 +423,13 @@ pub fn compare_inventories(l: &Inventory, r: &Inventory, max_rows: usize) -> Val
     // Where a file may have moved: the right's new paths by content, each taken once, so two
     // copies don't both move to one file (#283).
     let mut move_to: BTreeMap<&str, std::collections::VecDeque<&str>> = BTreeMap::new();
-    for x in rm.values().filter(|x| !lm.contains_key(x.path.as_str())) {
+    let (unknown_left, unknown_right) = (unread_in(l), unread_in(r));
+    for x in rm.values().filter(|x| !lm.contains_key(x.path.as_str()) && !unknown_left(&x.path)) {
         if let Some(h) = x.sha256.as_deref() {
             move_to.entry(h).or_default().push_back(x.path.as_str());
         }
     }
-    for (p, e) in &lm {
+    for (p, e) in lm.iter().filter(|(p, _)| !unknown_right(p)) {
         match rm.get(p) {
             Some(x) if x.sha256 == e.sha256 => unchanged += 1,
             Some(x) => changed.push(json!({"path": p, "kind": e.kind, "size": [e.size, x.size], "sha256": [e.sha256, x.sha256]})),
@@ -426,15 +439,19 @@ pub fn compare_inventories(l: &Inventory, r: &Inventory, max_rows: usize) -> Val
             },
         }
     }
-    let moved_to: std::collections::BTreeSet<String> = moved.iter().filter_map(|m| m["to"].as_str().map(String::from)).collect();
-    for (p, e) in &rm {
+    let moved_to: BTreeSet<String> = moved.iter().filter_map(|m| m["to"].as_str().map(String::from)).collect();
+    for (p, e) in rm.iter().filter(|(p, _)| !unknown_left(p)) {
         if !lm.contains_key(p) && !moved_to.contains(*p) {
             added.push(json!({"path": p, "kind": e.kind, "size": e.size}));
         }
     }
     let total = added.len() + removed.len() + changed.len() + moved.len();
+    let rows_capped = [added.len(), removed.len(), changed.len(), moved.len()].iter().any(|n| *n > max_rows);
+    // Two files that couldn't be read may differ.
+    let unread = l.entries.iter().chain(&r.entries).any(|e| e.kind == "unread");
     json!({
-        "identical": total == 0 && l.content_id() == r.content_id(),
+        "identical": total == 0 && !unread && l.content_id() == r.content_id(),
+        "rows_capped": rows_capped,
         "left": {"root": l.root, "content_id": l.content_id(), "files": lm.len()},
         "right": {"root": r.root, "content_id": r.content_id(), "files": rm.len()},
         "counts": {"added": added.len(), "removed": removed.len(), "changed": changed.len(), "moved": moved.len(), "unchanged": unchanged},
@@ -465,7 +482,24 @@ mod tests {
         // Depth limit stops expansion.
         let mut shallow = Inventorier::new("b", "zip", InvLimits { max_depth: 0, ..Default::default() }, &|| false);
         shallow.add_file("outer.zip", &z, 0).unwrap();
-        assert_eq!(shallow.finish().entries.len(), 1);
+        let shallow = shallow.finish();
+        assert_eq!(shallow.entries.len(), 1);
+        assert_eq!(serde_json::to_value(&shallow).unwrap()["unopened_nested"], 1);
+        assert!(!shallow.truncated);
+        assert_eq!(shallow.entries[0].note.as_deref(), Some("nested archive not opened: depth limit"));
+    }
+
+    #[test]
+    fn oversized_nested_archive_is_counted_without_truncating_the_listing() {
+        let z = fx::zip_stored(&[("leaf.txt", b"leaf")]);
+        let mut inv = Inventorier::new("bundle", "directory", InvLimits { max_nested_bytes: 0, ..Default::default() }, &|| false);
+        inv.add_file("inner.zip", &z, 0).unwrap();
+        inv.add_file("other.txt", b"other", 0).unwrap();
+        let inv = inv.finish();
+        assert_eq!(serde_json::to_value(&inv).unwrap()["unopened_nested"], 1);
+        assert!(!inv.truncated);
+        assert_eq!(inv.entries.len(), 2);
+        assert_eq!(inv.entries[0].note.as_deref(), Some("nested archive not opened: too large"));
     }
 
     #[test]
@@ -481,6 +515,25 @@ mod tests {
         b.add_file("new.js", b"4", 0).unwrap();
         let d = compare_inventories(&a.finish(), &b.finish(), 100);
         assert_eq!(d["counts"], json!({"added": 1, "removed": 0, "changed": 1, "moved": 1, "unchanged": 1}));
+    }
+
+    /// Counts stay complete while the row lists are cut; `rows_capped` says which happened.
+    #[test]
+    fn a_capped_comparison_says_rows_were_cut() {
+        let mut a = Inventorier::new("a", "directory", InvLimits::default(), &|| false);
+        a.add_file("x.js", b"1", 0).unwrap();
+        a.add_file("y.js", b"2", 0).unwrap();
+        let mut b = Inventorier::new("b", "directory", InvLimits::default(), &|| false);
+        b.add_file("x.js", b"11", 0).unwrap();
+        b.add_file("y.js", b"22", 0).unwrap();
+        let (a, b) = (a.finish(), b.finish());
+        let capped = compare_inventories(&a, &b, 1);
+        assert_eq!(capped["counts"]["changed"], 2);
+        assert_eq!(capped["changed"].as_array().map(Vec::len), Some(1));
+        assert_eq!(capped["rows_capped"], true);
+        let all = compare_inventories(&a, &b, 100);
+        assert_eq!(all["rows_capped"], false);
+        assert_eq!(all["changed"].as_array().map(Vec::len), Some(2));
     }
 
     /// #281: the same files listed in another order are the same content tree.

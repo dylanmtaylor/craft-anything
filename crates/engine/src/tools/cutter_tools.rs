@@ -33,7 +33,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "Run one read-only Rizin command in a shared Cutter session (port, default 9090) and return its text, paged by lines: information (i…), printing and disassembly (p…, x…), analysis (a…), search (/…), seek (s…), flags (f…), comments (C…), types (t…) and help (?…). Writes, shell escapes, scripts, debugging, pipes and chaining are refused. Analysis and seek commands change what the Cutter window shows, as if typed in its console.",
             "Ask a Cutter window you've shared for information.",
             Toolset::Native,
-            Effects::ACCESSES_NETWORK | Effects::MUTATES_TARGET,
+            Effects::ACCESSES_NETWORK | Effects::MUTATES_TARGET | Effects::CARRIES_TARGET_CONTENT,
             Requires::Nothing,
             schema_of::<CommandParams>,
             native_cutter_command_run,
@@ -107,7 +107,9 @@ fn native_cutter_command_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
         return Err(ToolError::invalid("port must be 1–65535"));
     }
     ctx.report(None, format!("cutter: {cmd}"));
-    let (text, truncated) = cutter::command(p.port, &cmd, Duration::from_secs(120))?;
+    // Called once: allowed commands can change the session (a relative seek, a comment, a flag),
+    // so an interrupted call isn't sent again.
+    let (text, truncated) = cutter::command_once(p.port, &cmd, Duration::from_secs(120))?;
     let limit = p.limit.clamp(1, 20_000);
     let total = text.lines().count();
     let page: Vec<&str> = text.lines().skip(p.offset).take(limit).collect();

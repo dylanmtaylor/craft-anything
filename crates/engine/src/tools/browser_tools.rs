@@ -36,7 +36,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "List the debuggable targets (pages, workers, iframes) of a loopback CDP endpoint with their ids, kinds and origin-only URLs, plus the browser product and protocol version. Read-only discovery over HTTP; no WebSocket.",
             "See which pages are open in a browser you can inspect.",
             Toolset::Browser,
-            Effects::NETWORK_EVIDENCE.union(Effects::LAUNCHES_PROCESS),
+            Effects::NETWORK_EVIDENCE.union(Effects::LAUNCHES_PROCESS).union(Effects::CARRIES_TARGET_CONTENT),
             Requires::Nothing,
             schema_of::<ListTargetsParams>,
             web_pages_list,
@@ -47,7 +47,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "Passively observe one page over CDP for a short window: frame origins, a DOM summary (node names/types and attribute names with value lengths only), parsed scripts (optionally their sources, each with its sha256), resources, and — each opt-in — accessibility names, console entries, network request outlines, WebSocket outlines and storage key names. Never navigates, clicks or evaluates. Cookies, auth headers and storage values are never kept; JSON bodies become outlines.",
             "Look at what a web page is made of and what it loads, without touching it or exposing passwords.",
             Toolset::Browser,
-            Effects::NETWORK_EVIDENCE.union(Effects::LAUNCHES_PROCESS),
+            Effects::NETWORK_EVIDENCE.union(Effects::LAUNCHES_PROCESS).union(Effects::CARRIES_TARGET_CONTENT),
             Requires::Nothing,
             schema_of::<InspectPageParams>,
             web_page_show,
@@ -58,7 +58,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "Fetch the scripts a live page has loaded over CDP and run the built-in JavaScript analyser on them: chunk graph, module boundaries, routes, HTTP endpoints and vendor fingerprints. Optionally decodes inline (data:) source maps and fetches same-origin maps. Passive; nothing is executed.",
             "Map how a website's JavaScript is put together, straight from a running page.",
             Toolset::Browser,
-            Effects::NETWORK_EVIDENCE.union(Effects::LAUNCHES_PROCESS),
+            Effects::NETWORK_EVIDENCE.union(Effects::LAUNCHES_PROCESS).union(Effects::CARRIES_TARGET_CONTENT),
             Requires::Nothing,
             schema_of::<AnalyzeBundleParams>,
             web_page_js_analyze,
@@ -69,7 +69,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "Passively watch one page over a longer window (default 10s) and record a bounded timeline of network request outlines, console entries, WebSocket frame outlines and navigation/lifecycle events, all data-minimised. Never navigates or evaluates.",
             "Watch what a web page does over a few seconds — what it loads and sends — without touching it.",
             Toolset::Browser,
-            Effects::NETWORK_EVIDENCE.union(Effects::LAUNCHES_PROCESS),
+            Effects::NETWORK_EVIDENCE.union(Effects::LAUNCHES_PROCESS).union(Effects::CARRIES_TARGET_CONTENT),
             Requires::Nothing,
             schema_of::<ObserveSessionParams>,
             web_page_watch,
@@ -80,7 +80,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "Best effort: enable the experimental WebMCP CDP domain and collect any tools the page advertises (names and declared input outlines only) during a short window. The tools are never invoked. Honest when the browser does not support the domain.",
             "Check whether a web page offers built-in AI tools, without running any of them.",
             Toolset::Browser,
-            Effects::NETWORK_EVIDENCE.union(Effects::LAUNCHES_PROCESS),
+            Effects::NETWORK_EVIDENCE.union(Effects::LAUNCHES_PROCESS).union(Effects::CARRIES_TARGET_CONTENT),
             Requires::Nothing,
             schema_of::<DiscoverWebmcpParams>,
             web_mcp_tools_list,
@@ -91,7 +91,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "Capture a PNG screenshot of the current state of one page and return it inline with its sha256 (plus bytes, dimensions, base64). Passive; the page is not navigated.",
             "Take a picture of a web page as it looks right now.",
             Toolset::Browser,
-            Effects::NETWORK_EVIDENCE.union(Effects::LAUNCHES_PROCESS),
+            Effects::NETWORK_EVIDENCE.union(Effects::LAUNCHES_PROCESS).union(Effects::CARRIES_TARGET_CONTENT),
             Requires::Nothing,
             schema_of::<ScreenshotParams>,
             web_page_screenshot_take,
@@ -102,7 +102,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "Compare two web_page_show captures (frame origins, elements, resources, endpoints and script URLs added or removed), or two web_walkthrough_record runs step by step (steps aligned by step_id, then position: action, status, URL, error and artifact changes; network requests; event counts). normalization lists plain text replacements (e.g. a build id) applied to both sides first. Pure computation over evidence; no browser.",
             "See what changed between two looks at a web page.",
             Toolset::Browser,
-            Effects::EVIDENCE,
+            Effects::EVIDENCE.union(Effects::CARRIES_TARGET_CONTENT),
             Requires::Nothing,
             schema_of::<CompareCapturesParams>,
             web_snapshots_compare,
@@ -124,7 +124,11 @@ pub fn specs() -> Vec<ToolSpec> {
             "Run a scripted browser session (goto/click/fill/press/select/wait; elements by CSS selector, test_id, or role and accessible name; optional step_id per step) over CDP, attaching to a loopback endpoint or launching a located Chromium. A fixed environment (viewport, locale, time zone, colour scheme, reduced motion, service workers; 1280x720, en-US, UTC, light by default) makes runs repeatable. Captures per-step network request outlines and optional screenshots; keep_bodies can also keep request/response bodies and header values (off by default, credentials and declared secrets redacted). storage can start the run with cookies and local/session storage (values treated as secrets). capture records screenshot, DOM, accessibility tree, history and storage key names after each step and/or at the end. capture.events records console, page errors, WebSockets, frames, workers, popups and (blocked) downloads, each tagged with its step. Executes page interactions and accesses the network, so it needs your approval; declared secrets are redacted in every encoding and bodies are reduced to outlines.",
             "Drive a website through a few steps and record what it does, with your permission.",
             Toolset::Browser,
-            Effects::EVIDENCE.union(Effects::EXECUTES_FOREIGN_CODE).union(Effects::ACCESSES_NETWORK).union(Effects::LAUNCHES_PROCESS),
+            Effects::EVIDENCE
+                .union(Effects::EXECUTES_FOREIGN_CODE)
+                .union(Effects::ACCESSES_NETWORK)
+                .union(Effects::LAUNCHES_PROCESS)
+                .union(Effects::CARRIES_TARGET_CONTENT),
             Requires::Nothing,
             schema_of::<WalkthroughParams>,
             web_walkthrough_record,
@@ -159,7 +163,7 @@ pub(crate) fn resolve_browser(
     no_sandbox: bool,
     dl: &Deadline,
 ) -> Result<Browser, ToolError> {
-    let opts = LaunchOptions { allow_launch: launch, headless, no_sandbox, startup_secs: 30 };
+    let opts = LaunchOptions { allow_launch: launch, headless, no_sandbox, ..LaunchOptions::default() };
     Browser::resolve(ctx, endpoint, &opts, dl)
 }
 
@@ -263,7 +267,9 @@ fn web_pages_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolEr
     let dl = deadline(ctx, p.timeout_secs)?;
     let browser = resolve_browser(ctx, p.cdp_endpoint.as_deref(), p.launch, p.headless, p.no_sandbox, &dl)?;
     let targets = cdp::json_list(&browser.endpoint, &dl)?;
-    let rows: Vec<Value> = targets.iter().take(2000).map(target_row).collect();
+    // In the person's own browser only the study tab is listed, not their other tabs.
+    let ours = |t: &&Value| browser.tab.as_deref().is_none_or(|id| t.get("id").and_then(Value::as_str) == Some(id));
+    let rows: Vec<Value> = targets.iter().filter(ours).take(2000).map(target_row).collect();
     let pages = rows.iter().filter(|r| r["type"] == "page").count();
     let summary = format!("{} target(s) at {} ({} page(s)); {} {}.", rows.len(), browser.endpoint.origin, pages, browser.product, browser.version);
     let ev = EvidenceBuilder::new(
@@ -315,6 +321,8 @@ const SCRIPT_RECORD_CAP: usize = 50_000;
 const SCRIPT_META_BUDGET: usize = 8 << 20;
 const SOURCE_TEXT_BUDGET: usize = 32 << 20;
 const NETWORK_RECORD_CAP: usize = 20_000;
+/// JSON responses read for an outline; counts JSON responses, not all requests (#1811).
+const JSON_OUTLINE_CAP: usize = 200;
 
 /// Enable the needed domains, observe for `watch_ms`, and build a data-minimised capture.
 pub(crate) fn capture_page(
@@ -343,6 +351,8 @@ pub(crate) fn capture_page(
     let window = window_deadline(ctx, watch_ms, dl);
     client.pump_until(&window)?;
     let events = client.take_events();
+    let mut dialogs = web_common::dialogs_from(&events);
+    web_common::redact_dialogs(&mut dialogs, secrets);
 
     // Frame tree → origins.
     let frames = client.call("Page.getFrameTree", json!({}), None, dl).unwrap_or(Value::Null);
@@ -395,6 +405,7 @@ pub(crate) fn capture_page(
         "watch_ms": watch_ms,
         "dropped_events": dropped,
         "secret_redactions": secrets.redactions,
+        "dialogs": dialogs,
     });
     Ok(PageCapture { result, scripts, dropped })
 }
@@ -567,17 +578,24 @@ pub(crate) fn collect_network(
             _ => {}
         }
     }
-    // Optional JSON body outlines for JSON responses.
+    // Optional JSON body outlines for JSON responses. The cap counts JSON responses, not every
+    // request: a page that loads its data after 230 scripts, styles and telemetry calls still got
+    // outlines for what mattered (#1811).
+    let mut json = None;
     if want_body_outlines {
-        let ids: Vec<String> = order.iter().take(200).cloned().collect();
-        for id in ids {
+        let json_ids: Vec<String> = order
+            .iter()
+            .filter(|id| reqs.get(*id).and_then(|e| e.get("mime_type")).and_then(Value::as_str).is_some_and(|m| m.contains("json")))
+            .cloned()
+            .collect();
+        let mut outlined = 0u64;
+        let mut tried = 0u64;
+        let mut ids = json_ids.iter().take(JSON_OUTLINE_CAP);
+        for id in ids.by_ref() {
             if dl.expired() {
                 break;
             }
-            let is_json = reqs.get(&id).and_then(|e| e.get("mime_type")).and_then(Value::as_str).is_some_and(|m| m.contains("json"));
-            if !is_json {
-                continue;
-            }
+            tried += 1;
             if let Ok(body) = client.call("Network.getResponseBody", json!({"requestId": id}), None, dl)
                 && let Some(text) = body.get("body").and_then(Value::as_str)
             {
@@ -588,19 +606,37 @@ pub(crate) fn collect_network(
                 };
                 if let Some(t) = decoded
                     && let Ok(v) = serde_json::from_str::<Value>(&t)
-                    && let Some(entry) = reqs.get_mut(&id)
+                    && let Some(entry) = reqs.get_mut(id)
                 {
                     entry["json_body_outline"] = web_common::json_outline(&v);
+                    outlined += 1;
                 }
             }
         }
+        // Why each JSON response got no outline, so a missing outline isn't read as a response with
+        // no JSON body: it was past the cap, the deadline ended the reading, or its body couldn't
+        // be read as JSON (a redirect, a body Chrome no longer holds, text that isn't JSON).
+        let total = json_ids.len() as u64;
+        let past_cap = total.saturating_sub(JSON_OUTLINE_CAP as u64);
+        let after_deadline = total.saturating_sub(past_cap).saturating_sub(tried);
+        json = Some(json!({
+            "json_responses": total,
+            "json_outlines": outlined,
+            "json_outlines_past_cap": past_cap,
+            "json_outlines_after_deadline": after_deadline,
+            "json_outlines_unreadable": tried.saturating_sub(outlined),
+        }));
     }
+    let mut kept_bodies = None;
     if content.response_body {
-        let ids: Vec<String> = order.iter().take(200).cloned().collect();
+        let ids: Vec<String> = order.iter().take(RESPONSE_BODY_CAP).cloned().collect();
+        let mut tried = 0u64;
+        let mut unreadable = 0u64;
         for id in ids {
             if dl.expired() {
                 break;
             }
+            tried += 1;
             let kept = match client.call("Network.getResponseBody", json!({"requestId": id}), None, dl) {
                 Ok(body) => {
                     let text = body.get("body").and_then(Value::as_str).unwrap_or_default();
@@ -611,15 +647,115 @@ pub(crate) fn collect_network(
                     };
                     web_common::kept_body(&raw, secrets)
                 }
-                Err(e) => json!({"state": "unavailable", "reason": e.message}),
+                Err(e) => {
+                    unreadable += 1;
+                    json!({"state": "unavailable", "reason": e.message})
+                }
             };
             if let Some(entry) = reqs.get_mut(&id) {
                 entry["response_body"] = kept;
             }
         }
+        // Like the outlines above: a request with no kept body was past the cap, after the
+        // deadline, or its body couldn't be read, never "it had no body".
+        let total = order.len() as u64;
+        let past_cap = total.saturating_sub(RESPONSE_BODY_CAP as u64);
+        kept_bodies = Some(json!({
+            "requests": total,
+            "kept": tried.saturating_sub(unreadable),
+            "past_cap": past_cap,
+            "after_deadline": total.saturating_sub(past_cap).saturating_sub(tried),
+            "unreadable": unreadable,
+        }));
     }
     let items: Vec<Value> = order.iter().filter_map(|id| reqs.get(id).cloned()).collect();
-    json!({"request_count": items.len(), "requests": items})
+    let mut out = json!({"request_count": items.len(), "requests": items});
+    if let Some(json) = json {
+        out["json_outlines"] = json;
+    }
+    if let Some(bodies) = kept_bodies {
+        out["response_bodies"] = bodies;
+    }
+    out
+}
+
+/// Most response bodies a run keeps (`keep_bodies.response_body`).
+const RESPONSE_BODY_CAP: usize = 200;
+
+/// How many of a run's requests kept their response body. When some didn't, a limitation says
+/// how many and why, so a request without `response_body` isn't read as one that had no body.
+fn kept_body_limitation(network: &Value) -> Option<Limitation> {
+    let counts = network.get("response_bodies")?;
+    let total = counts.get("requests")?.as_u64()?;
+    let count = |key: &str| counts.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let kept = count("kept");
+    if total <= kept {
+        return None;
+    }
+    let mut why = Vec::new();
+    for (key, words) in [
+        ("past_cap", format!("past the first {RESPONSE_BODY_CAP} requests")),
+        ("after_deadline", "after the run's deadline".to_string()),
+        ("unreadable", "whose body the browser couldn't return".to_string()),
+    ] {
+        let n = count(key);
+        if n > 0 {
+            why.push(format!("{n} {words}"));
+        }
+    }
+    let rest = match why.split_last() {
+        None => String::new(),
+        Some((last, [])) => last.clone(),
+        Some((last, head)) => format!("{} and {last}", head.join(", ")),
+    };
+    Some(Limitation::new(
+        "response_bodies_partial",
+        format!("{kept} of {total} requests kept a response body; the rest were {rest}, so a missing body doesn't mean the response had none."),
+    ))
+}
+
+/// How many JSON responses in the window got a body outline. When some didn't, a limitation says
+/// so, so an absent outline is never read as "this response had no JSON body" (#1811).
+fn json_outline_limitation(result: &Value) -> Option<Limitation> {
+    let counts = result.pointer("/network/json_outlines")?;
+    let total = counts.get("json_responses")?.as_u64()?;
+    let count = |key: &str| counts.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let outlined = count("json_outlines");
+    if total <= outlined {
+        return None;
+    }
+    let mut why = Vec::new();
+    for (key, words) in [
+        ("json_outlines_past_cap", format!("past the first {JSON_OUTLINE_CAP} JSON responses")),
+        ("json_outlines_after_deadline", "after the window's deadline".to_string()),
+        ("json_outlines_unreadable", "whose body couldn't be read as JSON".to_string()),
+    ] {
+        let n = count(key);
+        if n > 0 {
+            why.push(format!("{n} {words}"));
+        }
+    }
+    let rest = match why.split_last() {
+        None => String::new(),
+        Some((last, [])) => last.clone(),
+        Some((last, head)) => format!("{} and {last}", head.join(", ")),
+    };
+    Some(Limitation::new(
+        "json_outlines_partial",
+        format!(
+            "{outlined} of {total} JSON responses got a body outline; the rest were {rest}, so a missing outline doesn't mean the response had no JSON body."
+        ),
+    ))
+}
+
+/// Write the requests and answers a browser run kept as a HAR 1.2 recording, which
+/// `web_standin_build` reads, so a rebuilt front end can be given recorded answers (#1838).
+pub fn write_recording(requests: &[Value], path: &std::path::Path) -> Result<(), ToolError> {
+    let har = craft_anything_analysis::web_har::har_from_network(requests, &craft_anything_analysis::web_har::utc_iso_now());
+    let bytes = serde_json::to_vec_pretty(&har).map_err(|e| ToolError::internal(format!("the recording couldn't be written: {e}")))?;
+    // The bodies are a person's traffic, not declared secrets: private permissions keep other
+    // users on the machine out of the file, as the stand-in built from it already does.
+    craft_anything_platform::write_atomic_private(path, &bytes)
 }
 
 fn collect_websockets(events: &[cdp::CdpEvent], secrets: &mut Secrets) -> Value {
@@ -776,9 +912,9 @@ fn web_page_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolErr
     let dl = deadline(ctx, p.timeout_secs)?;
     let browser = resolve_browser(ctx, p.cdp_endpoint.as_deref(), p.launch, p.headless, p.no_sandbox, &dl)?;
     let targets = cdp::json_list(&browser.endpoint, &dl)?;
-    let target = web_common::pick_target(&targets, p.target_id.as_deref(), Some("page"))?;
+    let target = browser.page_target(&targets, p.target_id.as_deref())?;
     let page_url = web_common::sanitize_url(target.get("url").and_then(Value::as_str).unwrap_or_default());
-    let mut client = web_common::connect_target(&browser, target, PAGE_MAX_MESSAGE, &dl)?;
+    let mut client = web_common::connect_target_answering_dialogs(&browser, target, PAGE_MAX_MESSAGE, &dl)?;
     let flags = CaptureFlags {
         accessibility_text: p.with_accessibility_text,
         console_text: p.with_console_text,
@@ -796,8 +932,9 @@ fn web_page_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolErr
     let scripts_n = cap.result["scripts"].as_array().map_or(0, Vec::len);
     let req_n = cap.result["network"]["request_count"].as_u64().unwrap_or(0);
     let summary = format!(
-        "Inspected {page_url}: {scripts_n} script(s), {req_n} request outline(s), {} frame origin(s).",
-        cap.result["frame_origins"].as_array().map_or(0, Vec::len)
+        "Inspected {page_url}: {scripts_n} script(s), {req_n} request outline(s), {} frame origin(s).{}",
+        cap.result["frame_origins"].as_array().map_or(0, Vec::len),
+        web_common::dialogs_said_in(&cap.result["dialogs"])
     );
     let ev = passive_evidence(
         "web_page_show",
@@ -835,6 +972,7 @@ fn passive_evidence(
     declared_secrets: usize,
     redactions: u64,
 ) -> Result<craft_anything_evidence::Evidence, ToolError> {
+    let outlines_partial = json_outline_limitation(&result);
     let mut b = EvidenceBuilder::new(op, Subject { kind: "website".into(), sha256: None, name: Some(origin.to_string()) }, browser_env(clean_room, browser))
         .params(json!({"endpoint": browser.endpoint.origin, "sensitive_value_declarations": declared_secrets}))
         .result(result)
@@ -851,6 +989,9 @@ fn passive_evidence(
         ))
         .coverage(Coverage { status: CoverageStatus::Partial, examined: None, total: None, next_offset: None })
         .location(Location::new("url", origin.to_string()));
+    if let Some(partial) = outlines_partial {
+        b = b.limitation(partial);
+    }
     if dropped > 0 {
         b = b.limitation(Limitation::new("events_dropped", format!("{dropped} event(s) were dropped against the capture budget")));
     }
@@ -899,9 +1040,9 @@ fn web_page_js_analyze(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
     let dl = deadline(ctx, p.timeout_secs)?;
     let browser = resolve_browser(ctx, p.cdp_endpoint.as_deref(), p.launch, p.headless, p.no_sandbox, &dl)?;
     let targets = cdp::json_list(&browser.endpoint, &dl)?;
-    let target = web_common::pick_target(&targets, p.target_id.as_deref(), Some("page"))?;
+    let target = browser.page_target(&targets, p.target_id.as_deref())?;
     let page_url = web_common::sanitize_url(target.get("url").and_then(Value::as_str).unwrap_or_default());
-    let mut client = web_common::connect_target(&browser, target, PAGE_MAX_MESSAGE, &dl)?;
+    let mut client = web_common::connect_target_answering_dialogs(&browser, target, PAGE_MAX_MESSAGE, &dl)?;
     let flags = CaptureFlags { script_sources: true, network: false, console: false, ..CaptureFlags::default() };
     let mut secrets = Secrets::new(&[]);
     let cap = capture_page(&mut client, &page_url, flags, p.watch_ms, &mut secrets, ctx, &dl);
@@ -945,11 +1086,13 @@ fn web_page_js_analyze(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
         o.insert("origin".into(), json!(page_url));
         o.insert("source_maps".into(), json!(source_maps));
         o.insert("scripts_seen".into(), json!(cap.scripts.len()));
+        o.insert("dialogs".into(), cap.result["dialogs"].clone());
     }
     let summary = format!(
-        "Analysed {} script(s) from {page_url}: {total_modules} module(s), {endpoints} endpoint(s), {routes} route(s){}.",
+        "Analysed {} script(s) from {page_url}: {total_modules} module(s), {endpoints} endpoint(s), {routes} route(s){}.{}",
         cap.scripts.len(),
-        if bundlers.is_empty() { String::new() } else { format!(", bundled with {}", bundlers.join("/")) }
+        if bundlers.is_empty() { String::new() } else { format!(", bundled with {}", bundlers.join("/")) },
+        web_common::dialogs_said_in(&cap.result["dialogs"])
     );
     let ev = EvidenceBuilder::new(
         "web_page_js_analyze",
@@ -1096,9 +1239,9 @@ fn web_page_watch(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolEr
     let dl = deadline(ctx, p.timeout_secs)?;
     let browser = resolve_browser(ctx, p.cdp_endpoint.as_deref(), p.launch, p.headless, p.no_sandbox, &dl)?;
     let targets = cdp::json_list(&browser.endpoint, &dl)?;
-    let target = web_common::pick_target(&targets, p.target_id.as_deref(), Some("page"))?;
+    let target = browser.page_target(&targets, p.target_id.as_deref())?;
     let page_url = web_common::sanitize_url(target.get("url").and_then(Value::as_str).unwrap_or_default());
-    let mut client = web_common::connect_target(&browser, target, PAGE_MAX_MESSAGE, &dl)?;
+    let mut client = web_common::connect_target_answering_dialogs(&browser, target, PAGE_MAX_MESSAGE, &dl)?;
     let flags = CaptureFlags { network: true, console: true, websocket_outlines: p.with_websocket_outlines, ..CaptureFlags::default() };
     let mut secrets = Secrets::new(&p.hidden_values);
     let cap = capture_page(&mut client, &page_url, flags, p.watch_ms, &mut secrets, ctx, &dl);
@@ -1106,7 +1249,11 @@ fn web_page_watch(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolEr
     let cap = cap?;
     let req_n = cap.result["network"]["request_count"].as_u64().unwrap_or(0);
     let con_n = cap.result["console"]["count"].as_u64().unwrap_or(0);
-    let summary = format!("Watched {page_url} for {}ms: {req_n} request outline(s), {con_n} console entr(y/ies).", p.watch_ms);
+    let summary = format!(
+        "Watched {page_url} for {}ms: {req_n} request outline(s), {con_n} console entr(y/ies).{}",
+        p.watch_ms,
+        web_common::dialogs_said_in(&cap.result["dialogs"])
+    );
     let ev = passive_evidence(
         "web_page_watch",
         ctx.session.clean_room(),
@@ -1152,15 +1299,17 @@ fn web_mcp_tools_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     let dl = deadline(ctx, p.timeout_secs)?;
     let browser = resolve_browser(ctx, p.cdp_endpoint.as_deref(), p.launch, p.headless, p.no_sandbox, &dl)?;
     let targets = cdp::json_list(&browser.endpoint, &dl)?;
-    let target = web_common::pick_target(&targets, p.target_id.as_deref(), Some("page"))?;
+    let target = browser.page_target(&targets, p.target_id.as_deref())?;
     let page_url = web_common::sanitize_url(target.get("url").and_then(Value::as_str).unwrap_or_default());
-    let mut client = web_common::connect_target(&browser, target, PAGE_MAX_MESSAGE, &dl)?;
+    let mut client = web_common::connect_target_answering_dialogs(&browser, target, PAGE_MAX_MESSAGE, &dl)?;
+    let mut dialogs = Vec::new();
     let supported = client.call("WebMCP.enable", json!({}), None, &dl);
     let (available, tools, note) = match supported {
         Ok(_) => {
             let window = window_deadline(ctx, p.watch_ms, &dl);
             let _ = client.pump_until(&window);
             let events = client.take_events();
+            dialogs = web_common::dialogs_from(&events);
             let mut tools: Vec<Value> = Vec::new();
             for ev in events.iter().filter(|e| e.method == "WebMCP.toolsAdded") {
                 for t in ev.params.get("tools").and_then(Value::as_array).into_iter().flatten().take(500) {
@@ -1174,19 +1323,21 @@ fn web_mcp_tools_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
         }
         Err(e) => return cleanup_then_err(&mut client, &dl, e),
     };
+    dialogs.extend(web_common::dialogs_from(&client.take_events()));
     cleanup(&mut client, &dl);
-    let summary = if available {
+    let mut summary = if available {
         format!("WebMCP on {page_url}: {} tool(s) advertised.", tools.len())
     } else {
         format!("WebMCP is not supported by the browser at {}.", browser.endpoint.origin)
     };
+    summary.push_str(&web_common::dialogs_said(&dialogs));
     let ev = EvidenceBuilder::new(
         "web_mcp_tools_list",
         Subject { kind: "website".into(), sha256: None, name: Some(page_url.clone()) },
         browser_env(ctx.session.clean_room(), &browser),
     )
     .params(json!({"endpoint": browser.endpoint.origin}))
-    .result(json!({"origin": page_url, "webmcp_supported": available, "tools": tools, "note": note}))
+    .result(json!({"origin": page_url, "webmcp_supported": available, "tools": tools, "note": note, "dialogs": dialogs}))
     .summary(summary)
     .confidence(Confidence::Observed)
     .authority(Authority::EarlierRecord)
@@ -1227,11 +1378,11 @@ fn web_page_screenshot_take(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutp
     let dl = deadline(ctx, p.timeout_secs)?;
     let browser = resolve_browser(ctx, p.cdp_endpoint.as_deref(), p.launch, p.headless, p.no_sandbox, &dl)?;
     let targets = cdp::json_list(&browser.endpoint, &dl)?;
-    let target = web_common::pick_target(&targets, p.target_id.as_deref(), Some("page"))?;
+    let target = browser.page_target(&targets, p.target_id.as_deref())?;
     let page_url = web_common::sanitize_url(target.get("url").and_then(Value::as_str).unwrap_or_default());
-    let mut client = web_common::connect_target(&browser, target, PAGE_MAX_MESSAGE, &dl)?;
-    let _ = client.call("Page.enable", json!({}), None, &dl);
+    let mut client = web_common::connect_target_answering_dialogs(&browser, target, PAGE_MAX_MESSAGE, &dl)?;
     let shot = client.call("Page.captureScreenshot", json!({"format": "png"}), None, &dl);
+    let dialogs = web_common::dialogs_from(&client.take_events());
     cleanup(&mut client, &dl);
     let shot = shot?;
     let data = shot
@@ -1240,14 +1391,15 @@ fn web_page_screenshot_take(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutp
         .ok_or_else(|| ToolError::new(craft_anything_evidence::ErrorCode::GarbledOutput, "the browser returned no screenshot data"))?;
     let bytes = web_common::b64_decode(data)?;
     let artifact = web_common::png_artifact(&bytes)?;
-    let summary = format!("Captured a {}×{} PNG of {page_url} ({} bytes).", artifact["width"], artifact["height"], bytes.len());
+    let summary =
+        format!("Captured a {}×{} PNG of {page_url} ({} bytes).{}", artifact["width"], artifact["height"], bytes.len(), web_common::dialogs_said(&dialogs));
     let ev = EvidenceBuilder::new(
         "web_page_screenshot_take",
         Subject { kind: "website".into(), sha256: None, name: Some(page_url.clone()) },
         browser_env(ctx.session.clean_room(), &browser),
     )
     .params(json!({"endpoint": browser.endpoint.origin, "target_id": p.target_id}))
-    .result(json!({"origin": page_url, "screenshot": artifact}))
+    .result(json!({"origin": page_url, "screenshot": artifact, "dialogs": dialogs}))
     .summary(summary)
     .confidence(Confidence::Observed)
     .authority(Authority::EarlierRecord)
@@ -2169,10 +2321,16 @@ fn web_walkthrough_record(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
     // Default to launching when no endpoint is given.
     let launch = p.launch || p.cdp_endpoint.is_none();
     let browser = resolve_browser(ctx, p.cdp_endpoint.as_deref(), launch, p.headless, p.no_sandbox, &dl)?;
+    // Blocking downloads applies to the whole browser and outlasts the run: in the person's own
+    // browser it would block their other tabs' downloads too.
+    if browser.tab.is_some() && p.capture.events.contains(&EventFamily::Downloads) {
+        return Err(ToolError::invalid("downloads can't be recorded in your own browser: blocking them there would block your other tabs' downloads too")
+            .with_remediation("Leave downloads out of capture.events, or study the site in a private browser (web_site_open without cdp_endpoint)."));
+    }
     let targets = cdp::json_list(&browser.endpoint, &dl)?;
-    let target = web_common::pick_target(&targets, p.target_id.as_deref(), Some("page"))?;
+    let target = browser.page_target(&targets, p.target_id.as_deref())?;
     let start_url = web_common::sanitize_url(target.get("url").and_then(Value::as_str).unwrap_or_default());
-    let mut client = web_common::connect_target(&browser, target, PAGE_MAX_MESSAGE, &dl)?;
+    let mut client = web_common::connect_target_answering_dialogs(&browser, target, PAGE_MAX_MESSAGE, &dl)?;
     let declared: Vec<String> = p.hidden_values.iter().chain(p.storage.values()).cloned().collect();
     let mut secrets = Secrets::new(&declared);
     let _ = client.call("Page.enable", json!({}), None, &dl);
@@ -2260,14 +2418,17 @@ fn web_walkthrough_record(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
     let final_artifacts =
         if p.capture.at_end.is_empty() { Value::Null } else { capture_artifacts(&mut client, &p.capture.at_end, 1024 * 1024, &mut secrets, &dl) };
     keep(&mut client, steps.len().checked_sub(1), &mut events);
+    let all: Vec<cdp::CdpEvent> = events.iter().map(|(_, e)| e.clone()).collect();
+    let mut dialogs = web_common::dialogs_from(&all);
+    web_common::redact_dialogs(&mut dialogs, &mut secrets);
     // Network capture over the whole run.
     let network = if p.capture_network {
-        let all: Vec<cdp::CdpEvent> = events.iter().map(|(_, e)| e.clone()).collect();
         let mut dropped = 0u64;
         collect_network(&mut client, &all, false, p.keep_bodies, &mut secrets, &dl, &mut dropped)
     } else {
         Value::Null
     };
+    let bodies_partial = kept_body_limitation(&network);
     let event_rows = if families.is_empty() {
         Value::Null
     } else {
@@ -2291,8 +2452,13 @@ fn web_walkthrough_record(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
     cleanup(&mut client, &dl);
 
     let ok_steps = steps.iter().filter(|s| s["status"] == "ok").count();
-    let summary =
-        format!("Ran {} of {} scripted step(s) on {start_url}{}.", ok_steps, p.actions.len(), aborted.as_ref().map(|a| format!(" ({a})")).unwrap_or_default());
+    let summary = format!(
+        "Ran {} of {} scripted step(s) on {start_url}{}.{}",
+        ok_steps,
+        p.actions.len(),
+        aborted.as_ref().map(|a| format!(" ({a})")).unwrap_or_default(),
+        web_common::dialogs_said(&dialogs)
+    );
     let result = json!({
         "browser": {"product": browser.product, "started_by": if browser.launched { "craft-anything" } else { "external" }, "cleanup": if browser.launched { "closed" } else { "disconnected" }},
         "start_url": start_url,
@@ -2305,6 +2471,7 @@ fn web_walkthrough_record(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
         "steps": steps,
         "network": network,
         "aborted": aborted,
+        "dialogs": dialogs,
         "secrets_hidden": p.hidden_values.len(),
         "secret_redactions": secrets.redactions,
     });
@@ -2324,6 +2491,9 @@ fn web_walkthrough_record(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
         .location(Location::new("url", start_url));
     if p.hidden_values.iter().any(|s| !s.is_empty()) {
         b = b.limitation(Limitation::new("secrets_redacted", format!("{} occurrence(s) of declared values were redacted", secrets.redactions)));
+    }
+    if let Some(l) = bodies_partial {
+        b = b.limitation(l);
     }
     Ok(ToolOutput::evidence(b.build()?))
 }
@@ -2450,4 +2620,4 @@ pub(crate) fn click_at(client: &mut CdpClient, x: f64, y: f64, dl: &Deadline) ->
 mod script_check;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

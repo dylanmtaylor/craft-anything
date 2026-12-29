@@ -22,7 +22,7 @@ pub fn specs() -> Vec<ToolSpec> {
         "Decompile a Java .class file or JAR (absolute path or the active target) to Java source with Vineflower, run as a program (its .jar with the configured Java, or a vineflower script; set its path in Settings → Engines). Without class: the decompiled source files with their line counts, paged with offset/limit (and the source itself when there is one file). With class (com.example.Foo or com/example/Foo): that class's source, paged by lines; inner classes are inside their outer class's file. Optional engine.",
         "Turn compiled Java back into readable source code.",
         Toolset::Java,
-        Effects::LAUNCHES_PROCESS | Effects::WRITES_FILESYSTEM,
+        Effects::LAUNCHES_PROCESS | Effects::WRITES_FILESYSTEM | Effects::CARRIES_TARGET_CONTENT,
         Requires::Engine("vineflower"),
         schema_of::<Params>,
         java_vineflower_decompile,
@@ -205,6 +205,28 @@ mod tests {
         assert_eq!(find_class(&s, "com.example.Foo").map(|f| f.0.as_str()), Some("com/example/Foo.java"));
         assert_eq!(find_class(&s, "org/demo/Bar").map(|f| f.1.as_str()), Some("class Bar {}\n"));
         assert!(find_class(&s, "Foo2").is_none());
+    }
+
+    /// A Java path set to a folder with no Java in it: the error says what's wrong with that
+    /// folder, not that Java isn't installed and should be given a path.
+    #[test]
+    fn a_java_folder_without_java_is_named_in_the_error() {
+        let d = tempfile::tempdir().unwrap();
+        let store = d.path().join("engines");
+        std::fs::create_dir_all(store.join("vineflower")).unwrap();
+        std::fs::write(store.join("vineflower").join("vineflower.jar"), "x").unwrap();
+        let empty = d.path().join("jdk");
+        std::fs::create_dir_all(&empty).unwrap();
+        let jar = d.path().join("app.jar");
+        std::fs::write(&jar, craft_anything_testkit::electron::zip_stored(&[("META-INF/MANIFEST.MF", b"x".as_slice())])).unwrap();
+        let mut s = crate::testing::session();
+        s.settings.deep_mode = true;
+        s.settings.engines.store_dir = Some(store);
+        s.settings.engines.tools.java = Some(empty.clone());
+        let e = Engine::new(s);
+        let err = e.call("java_vineflower_decompile", json!({"path": jar}), CallOptions::new(Caller::Mcp)).unwrap_err();
+        assert!(err.message.contains(&empty.display().to_string()) && err.message.contains("has no"), "{}", err.message);
+        assert!(err.remediation.as_deref().is_some_and(|r| r.starts_with("Correct the path")), "{:?}", err.remediation);
     }
 
     #[test]

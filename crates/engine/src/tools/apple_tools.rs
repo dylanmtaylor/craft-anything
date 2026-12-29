@@ -3,8 +3,8 @@
 //! and dynamic-library resolution inside app bundles. No Apple tooling is needed, so all of it
 //! works on any host.
 
-use super::artifact_tools::{WalkOptions, rel_to, walk_dir};
-use super::native_common::{page, spec};
+use super::artifact_tools::{WalkOptions, rel_to, unlisted_limitation, walk_dir};
+use super::native_common::{page, spec, unread_symbols};
 use super::static_input::{self, Input, builder, format_err};
 use crate::target::TargetKind;
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
@@ -39,7 +39,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "Decode a Mach-O code signature: code directories (identifier, team id, flags, hash type, slot counts, cdhash), page and special-slot hashes re-computed and compared, requirements as text, entitlements, and whether a CMS signature is present. The CMS signature itself is not verified.",
             "See who signed a Mac or iPhone program and what it is allowed to do.",
             Apple,
-            e,
+            e.union(Effects::CARRIES_TARGET_CONTENT),
             n,
             schema_of::<MachoParams>,
             apple_signature_show,
@@ -83,7 +83,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "Decode compiled nib and storyboard files (NIB archives and keyed-archive nibs; .nib, .storyboardc and whole app bundles) into object graphs: objects with classes and values, outlet and action connections, and the view hierarchy. Bounded by max_documents, max_objects and max_connections.",
             "See the screens, buttons and their wiring inside an app's interface files.",
             Apple,
-            e,
+            e.union(Effects::CARRIES_TARGET_CONTENT),
             n,
             schema_of::<IbParams>,
             apple_nib_decode,
@@ -94,7 +94,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "Read an NSKeyedArchiver property list: archiver, $top entries, the object table (paged) and the object graph below a root with references resolved (cycles and repeats become $ref).",
             "Unpack saved app data written by Apple's object archiver.",
             Apple,
-            e,
+            e.union(Effects::CARRIES_TARGET_CONTENT),
             n,
             schema_of::<KeyedArchiveParams>,
             apple_archive_decode,
@@ -113,7 +113,7 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             "apple_dylibs_resolve",
             "Library resolution",
-            "Follow how the dynamic linker would find every library an app bundle's programs load: @executable_path, @loader_path and @rpath chains, load-once, weak links and architecture slices, with outcomes resolved, system, unresolved or undetermined and findings such as skipped-rpath-entry. Never follows links out of the bundle.",
+            "Follow how the dynamic linker would find every library an app bundle's programs load: @executable_path, @loader_path and @rpath chains, load-once, weak links and architecture slices, with outcomes resolved, system (left to a system folder), unresolved (unresolved-weak when the program can do without it) or undetermined (it may be in another folder outside the bundle, which isn't opened) and findings such as skipped-rpath-entry. Never follows links out of the bundle.",
             "Check that an app's built-in libraries can all be found, and how.",
             Apple,
             e,
@@ -257,7 +257,7 @@ pub struct DylibParams {
     /// Absolute path of an app bundle (or a Mach-O inside one); the active target when omitted.
     #[serde(default)]
     pub path: Option<String>,
-    /// Extra folders searched for absolute install names outside the bundle (like a system root).
+    /// Where to look for libraries outside the bundle: / for this computer, or the folder of a copy of another disk.
     #[serde(default)]
     pub roots: Vec<String>,
     /// Architecture slice to follow; each entry program's preferred slice when omitted.
@@ -295,8 +295,8 @@ fn bundle_info_plist(dir: &Path) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// A bundle's main executable.
-fn bundle_executable(dir: &Path) -> Option<PathBuf> {
+/// A bundle's main executable: the one its Info.plist names, else the one named like the bundle.
+pub fn bundle_executable(dir: &Path) -> Option<PathBuf> {
     let exe_name =
         bundle_info_plist(dir).and_then(|p| read_plist_file(&p)).and_then(|v| v.get("CFBundleExecutable").and_then(plist::Value::as_str).map(str::to_string));
     let stem = dir.file_stem().map(|s| s.to_string_lossy().into_owned());
@@ -380,15 +380,21 @@ fn apple_macho_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
     let (imports, exports, n_imp, n_exp) = match &bin {
         Some(b) => {
             let (i, ci) = page(&b.imports, p.offset, p.limit);
-            let (x, cx) = page(&b.exports, p.offset, p.limit);
+            let exports = b.export_rows();
+            let (x, cx) = page(&exports, p.offset, p.limit);
             let _ = (ci, cx);
-            (i, x, b.imports.len(), b.exports.len())
+            (i, x, b.imports.len(), exports.len())
         }
         None => (Vec::new(), Vec::new(), 0, 0),
     };
     let total = n_imp.max(n_exp);
     let limit = p.limit.clamp(1, super::native_common::MAX_LIMIT);
-    let coverage = Coverage::page(imports.len().max(exports.len()) as u64, total as u64, p.offset as u64);
+    let mut coverage = Coverage::page(imports.len().max(exports.len()) as u64, total as u64, p.offset as u64);
+    let unread: Vec<String> = bin.iter().flat_map(|b| ["imports", "exports"].map(|list| unread_symbols(b, list))).flatten().collect();
+    if !unread.is_empty() {
+        coverage.status = CoverageStatus::Partial;
+        lims.push(Limitation::new("reader_notes", unread.join("; ")));
+    }
     if !deps.warnings.is_empty() {
         lims.push(Limitation::new("load_command_warnings", deps.warnings.join("; ")));
     }
@@ -502,7 +508,8 @@ fn check_hashes(slice: &[u8], sig_bytes: &[u8], sig: &codesign::Signature, cd: &
     if hs == 0 || hs > 64 || cd.page_size == 0 {
         return json!({"checked": false, "reason": "unsupported hash size or page size"});
     }
-    let base = cd.offset.saturating_add(cd.hash_offset as usize);
+    let base = cd.hash_offset as usize;
+    let cd_bytes = cd.offset.checked_add(cd.length as usize).and_then(|end| sig_bytes.get(cd.offset..end.min(sig_bytes.len()))).unwrap_or_default();
     let page = usize::try_from(cd.page_size).unwrap_or(4096);
     let limit = usize::try_from(cd.code_limit).unwrap_or(usize::MAX).min(slice.len());
     let mut matched = 0u64;
@@ -516,7 +523,8 @@ fn check_hashes(slice: &[u8], sig_bytes: &[u8], sig: &codesign::Signature, cd: &
             continue;
         }
         let end = start.saturating_add(page).min(limit);
-        let (Some(data), Some(stored)) = (slice.get(start..end), sig_bytes.get(base.saturating_add(i * hs)..base.saturating_add(i * hs + hs))) else {
+        let stored = i.checked_mul(hs).and_then(|n| base.checked_add(n)).and_then(|at| cd_bytes.get(at..at.checked_add(hs)?));
+        let (Some(data), Some(stored)) = (slice.get(start..end), stored) else {
             missing += 1;
             continue;
         };
@@ -540,8 +548,11 @@ fn check_hashes(slice: &[u8], sig_bytes: &[u8], sig: &codesign::Signature, cd: &
         if slot > i64::from(cd.special_slots) {
             continue;
         }
-        let stored = sig_bytes.get(base.saturating_sub(slot as usize * hs)..base.saturating_sub(slot as usize * hs).saturating_add(hs));
-        let Some(stored) = stored else { continue };
+        let stored = (slot as usize).checked_mul(hs).and_then(|n| base.checked_sub(n)).and_then(|at| cd_bytes.get(at..at.checked_add(hs)?));
+        let Some(stored) = stored else {
+            special.push(json!({"slot": -slot, "what": what, "status": "not-checked", "stored": null}));
+            continue;
+        };
         let zero = stored.iter().all(|&x| x == 0);
         let actual: Option<Vec<u8>> = match slot {
             2 | 5 | 7 => blob_for(slot as u32).map(<[u8]>::to_vec),
@@ -592,6 +603,7 @@ fn apple_signature_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
         ToolError::new(ErrorCode::NotSupported, "the code signature lies outside the file").with_remediation("The file may be truncated; check it is complete.")
     })?;
     let sig = codesign::parse(sig_bytes).map_err(|e| format_err(e, "a code signature"))?;
+    let sig_bytes = sig_bytes.get(..(sig.length as usize).min(sig_bytes.len())).unwrap_or_default();
     let checks: Vec<Value> = sig
         .code_directories
         .iter()
@@ -781,10 +793,13 @@ fn apple_nib_decode(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
     let mut files: Vec<(String, PathBuf)> = Vec::new();
     let mut storyboards = Vec::new();
     let mut truncated = false;
+    let mut unlisted = Vec::new();
     if root.is_dir() {
         let skip = |_: &str| false;
-        let walked = walk_dir(&root, &WalkOptions { max_files: 50_000, max_depth: 24, skip_dir: &skip, gitignore: false, include_hidden: false }, &ctx.cancel)?;
+        let mut walked =
+            walk_dir(&root, &WalkOptions { max_files: 50_000, max_depth: 24, skip_dir: &skip, gitignore: false, include_hidden: false }, &ctx.cancel)?;
         truncated |= walked.truncated;
+        unlisted = std::mem::take(&mut walked.unlisted);
         for f in &walked.files {
             if is_nib_path(&f.rel) {
                 // A .nib folder holding several variants: keep the first one only.
@@ -860,9 +875,11 @@ fn apple_nib_decode(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
     if capped {
         lims.push(Limitation::new(
             "truncated",
-            "A document, object or connection limit (or the folder walk limit) cut the listing short; raise the max_* parameters.",
+            "A document, object or connection limit cut the listing short (raise the max_* parameters), or the folder walk was cut short by its own limits or by entries that couldn't be read.",
         ));
     }
+    // Interface files in a folder that couldn't be listed were never looked for.
+    lims.extend(unlisted_limitation(&unlisted));
     if !failures.is_empty() {
         lims.push(Limitation::new("unreadable_documents", format!("{} document(s) could not be decoded", failures.len())));
     }
@@ -903,23 +920,30 @@ fn apple_archive_decode(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
         return Err(ToolError::invalid("limit must be 1–20000"));
     }
     let inp = static_input::load(ctx, p.path.as_deref(), 256 << 20)?;
-    let v = plist::parse(&inp.bytes).map_err(|e| format_err(e, "a property list"))?;
-    let a = keyed_archive::from_plist(&v).map_err(|e| format_err(e, "a keyed archive"))?;
-    let (root_name, root) = a.root(p.root.as_deref()).ok_or_else(|| {
-        ToolError::invalid(format!(
-            "no $top entry {:?}; entries are {}",
-            p.root.as_deref().unwrap_or("root"),
-            a.top.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(", ")
-        ))
-    })?;
-    let tree = a.project(root);
-    let rows = a.rows();
-    let total = rows.len();
-    let page_rows: Vec<&keyed_archive::ObjectRow> = rows.iter().skip(p.offset).take(p.limit).collect();
-    let mut classes: BTreeMap<String, usize> = BTreeMap::new();
-    for r in &rows {
-        if let Some(c) = &r.class {
-            *classes.entry(c.clone()).or_insert(0) += 1;
+    let mut v = plist::parse(&inp.bytes).map_err(|e| format_err(e, "a property list"))?;
+    let values = keyed_archive::take_top_values(&mut v);
+    let a = keyed_archive::from_owned_plist(v).map_err(|e| format_err(e, "a keyed archive"))?;
+    let wanted = p.root.as_deref().unwrap_or("root");
+    let object = a.root(p.root.as_deref());
+    let value = values.iter().find(|(k, _)| k == wanted).or_else(|| values.first().filter(|_| p.root.is_none() && object.is_none()));
+    let (root_name, root, tree) = match (value, object) {
+        (Some((name, value)), _) => (name.clone(), None, a.project_value(value)),
+        (None, Some((name, object))) => (name, Some(object), a.project(object)),
+        (None, None) => {
+            let names = a.top.iter().map(|(k, _)| k.as_str()).chain(values.iter().map(|(k, _)| k.as_str()));
+            return Err(ToolError::invalid(format!("no $top entry {wanted:?}; entries are {}", names.collect::<Vec<_>>().join(", "))));
+        }
+    };
+    let top_value = |(name, value): &(String, plist::Value)| match value {
+        plist::Value::Integer(_) | plist::Value::Real(_) | plist::Value::Bool(_) => json!({"name": name, "value": value.to_json()}),
+        _ => json!({"name": name, "note": "a value of its own; pass this name as `root` to read it"}),
+    };
+    let total = a.objects.len();
+    let page_rows = a.rows_page(p.offset, p.limit);
+    let mut classes: BTreeMap<&str, usize> = BTreeMap::new();
+    for i in 0..total {
+        if let Some(c) = a.class_name(i as u64) {
+            *classes.entry(c).or_insert(0) += 1;
         }
     }
     let summary = format!(
@@ -927,12 +951,12 @@ fn apple_archive_decode(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
         inp.name,
         if a.archiver.is_empty() { "an unnamed archiver" } else { a.archiver.as_str() },
         total,
-        a.class_of(root).unwrap_or_else(|| "a plain value".into())
+        root.and_then(|object| a.class_name(object)).unwrap_or("a plain value")
     );
     let mut b = builder(ctx, "apple_archive_decode", inp.subject.clone(), json!({"path": inp.path, "root": root_name, "offset": p.offset, "limit": p.limit}))
         .result(json!({
             "path": inp.path, "archiver": a.archiver, "version": a.version.map(plist::int_json),
-            "top": a.top.iter().map(|(k, v)| json!({"name": k, "object": v})).collect::<Vec<_>>(),
+            "top": a.top.iter().map(|(k, v)| json!({"name": k, "object": v})).chain(values.iter().map(top_value)).collect::<Vec<_>>(),
             "root": root_name, "root_object": root, "tree": tree, "class_counts": classes,
             "objects_total": total, "objects": page_rows,
         }))
@@ -976,6 +1000,10 @@ fn apple_assets_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     let c = car::parse(&inp.bytes).map_err(|e| format_err(e, "an asset catalog"))?;
     let total = c.renditions.len();
     let page_r: Vec<&car::Rendition> = c.renditions.iter().skip(p.offset).take(p.limit).collect();
+    let mut coverage = Coverage::page(page_r.len() as u64, total as u64, p.offset as u64);
+    if c.tree_incomplete {
+        coverage.status = CoverageStatus::Partial;
+    }
     let mut by_format: BTreeMap<String, usize> = BTreeMap::new();
     for r in &c.renditions {
         *by_format.entry(r.pixel_format.clone().unwrap_or_else(|| "unknown".into())).or_insert(0) += 1;
@@ -986,23 +1014,25 @@ fn apple_assets_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
         lims.push(Limitation::new("catalog_warnings", c.warnings.iter().take(20).cloned().collect::<Vec<_>>().join("; ")));
     }
     let summary = format!(
-        "{}: {} facet(s), {} rendition(s){}.",
+        "{}: {} facet(s), {} rendition(s){}.{}",
         inp.name,
         c.facets.len(),
         total,
-        c.header.as_ref().map(|h| format!(", schema {} storage {}", h.schema_version, h.storage_version)).unwrap_or_default()
+        c.header.as_ref().map(|h| format!(", schema {} storage {}", h.schema_version, h.storage_version)).unwrap_or_default(),
+        if c.tree_incomplete { " Some catalog tree entries could not be read." } else { "" }
     );
     let ev = builder(ctx, "apple_assets_list", inp.subject.clone(), json!({"path": inp.path, "offset": p.offset, "limit": p.limit}))
         .result(json!({
             "path": inp.path, "bom": c.bom, "header": c.header, "extended_metadata": c.extended_metadata,
             "key_format": c.key_format, "facets": c.facets, "appearances": c.appearances,
+            "tree_incomplete": c.tree_incomplete,
             "renditions_total": total, "renditions_by_pixel_format": by_format, "renditions": page_r,
         }))
         .summary(summary)
         .confidence(Confidence::Observed)
         .authority(Authority::OriginalFiles)
         .limitations(lims)
-        .coverage(Coverage::page(page_r.len() as u64, total as u64, p.offset as u64))
+        .coverage(coverage)
         .location(loc(&inp))
         .build()?;
     Ok(ToolOutput::evidence(ev))
@@ -1026,8 +1056,26 @@ fn normalize(p: &Path) -> PathBuf {
     out
 }
 
-fn is_system(name: &str) -> bool {
-    name.starts_with("/usr/lib/") || name.starts_with("/System/") || name.starts_with("/Library/Apple/")
+fn is_system(path: &Path) -> bool {
+    ["/usr/lib", "/System", "/Library/Apple"].iter().any(|folder| path.starts_with(folder))
+}
+
+/// A place that isn't looked at, with the outcome when no other has the library; `None` when it can't be there.
+fn outside(path: PathBuf) -> Option<(PathBuf, Probe)> {
+    // Nearly every Swift program searches /usr/lib/swift, for all its libraries. The system's
+    // frameworks are elsewhere, so one that is lost from the bundle must still be reported.
+    let framework = path.ancestors().any(|a| a.extension().is_some_and(|e| e == "framework"));
+    // macOS opens no path of 1,024 bytes or more. (The loader shortens one that `..` makes that long.)
+    if framework && path.starts_with("/usr/lib") || path.as_os_str().len() >= 1024 {
+        return None;
+    }
+    let outcome = if is_system(&path) { "system" } else { "undetermined" };
+    Some((path, Probe::Outside(outcome)))
+}
+
+/// Where a full path starts that names one of `bases`: its real folder, and the rest of the path.
+fn named<'p, 'b>(path: &'p Path, mut bases: impl Iterator<Item = &'b Base>) -> Option<(PathBuf, &'p Path)> {
+    bases.find_map(|b| Some((b.real.clone(), path.strip_prefix(&b.given).or_else(|_| path.strip_prefix(&b.real)).ok()?)))
 }
 
 /// An image waiting to be loaded: path, inherited run paths (text, defining folder), wanted slice.
@@ -1047,19 +1095,36 @@ struct Trace {
     counts: BTreeMap<&'static str, usize>,
 }
 
+/// The bundle, or a root: `/` for this computer, or the folder of a copy of another disk.
+struct Base {
+    given: PathBuf,
+    real: PathBuf,
+}
+
 struct Resolver<'a> {
     bundle: PathBuf,
-    bundle_canon: PathBuf,
-    roots: Vec<PathBuf>,
+    /// The bundle, then the roots.
+    bases: Vec<Base>,
     arch: Option<&'a str>,
     max_images: usize,
     bytes_read: u64,
+}
+
+/// Where a path leads.
+struct Way {
+    to: PathBuf,
+    /// The same place by the path's own names. (By its text, `..` behind a link is another place.)
+    name: PathBuf,
+    /// A link led out of the bundle and the roots.
+    by_link: bool,
 }
 
 enum Probe {
     Found(PathBuf),
     Absent,
     Escapes(PathBuf),
+    /// Not looked at; the outcome when no other place has the library.
+    Outside(&'static str),
 }
 
 impl Resolver<'_> {
@@ -1067,16 +1132,73 @@ impl Resolver<'_> {
         rel_to(&self.bundle, p)
     }
 
-    fn inside(&self, canon: &Path) -> bool {
-        canon.starts_with(&self.bundle_canon) || self.roots.iter().any(|r| std::fs::canonicalize(r).is_ok_and(|rc| canon.starts_with(rc)))
+    /// A real path below the bundle or root it is in, as that was given; `None` elsewhere.
+    fn inside(&self, real: &Path) -> Option<PathBuf> {
+        self.bases.iter().find_map(|b| real.strip_prefix(&b.real).ok().map(|rel| b.given.join(rel)))
     }
 
-    fn probe(&self, cand: &Path) -> Probe {
-        match std::fs::canonicalize(cand) {
-            Ok(c) if !c.is_file() => Probe::Absent,
-            Ok(c) if self.inside(&c) => Probe::Found(normalize(cand)),
-            Ok(c) => Probe::Escapes(c),
-            Err(_) => Probe::Absent,
+    /// Follow `path` from the real folder `at` as the system does: a link at once, so that `..` behind it
+    /// goes up from where it leads. Only the bundle and the roots are read; elsewhere a path goes by its
+    /// text. The error is the path by its own names, when it leads through something that isn't there.
+    fn walk(&self, mut at: PathBuf, path: &Path, links: &mut std::ops::Range<u32>) -> Result<Way, PathBuf> {
+        let shown = |at: &Path| self.inside(at).unwrap_or_else(|| at.to_path_buf());
+        let (mut name, mut by_link) = (shown(&at), false);
+        let mut parts = path.components();
+        while let Some(part) = parts.next() {
+            if self.inside(&at).is_some() && !at.is_dir() {
+                name.push(part);
+                name.extend(parts);
+                return Err(name);
+            }
+            match part {
+                Component::ParentDir => {
+                    // `/..` is `/`, and a root is the `/` of its disk.
+                    if self.bases[1..].iter().all(|root| root.real != at) {
+                        at.pop();
+                    }
+                    name = shown(&at);
+                }
+                Component::Normal(part) => {
+                    name.push(part);
+                    at.push(part);
+                    let Some(to) = self.inside(&at).and_then(|_| std::fs::read_link(&at).ok()) else { continue };
+                    at.pop();
+                    let (from, rest) = if to.has_root() {
+                        let disk = self.bases[1..].iter().filter(|root| at.starts_with(&root.real)).max_by_key(|root| root.real.components().count());
+                        let top = || disk.map_or_else(|| PathBuf::from("/"), |root| root.real.clone());
+                        named(&to, self.bases[..1].iter().chain(disk)).unwrap_or_else(|| (top(), to.strip_prefix("/").unwrap_or(&to)))
+                    } else {
+                        (at, to.as_path())
+                    };
+                    let Some(way) = links.next().and_then(|_| self.walk(from, rest, links).ok()) else {
+                        name.extend(parts);
+                        return Err(name);
+                    };
+                    at = way.to;
+                    by_link = self.inside(&at).is_none();
+                }
+                _ => {}
+            }
+        }
+        Ok(Way { to: at, name, by_link })
+    }
+
+    /// Look where a path leads from the real folder `at`; `None` when no library can be there. One is found
+    /// under its real path, which `@loader_path` in it starts from.
+    fn probe(&self, at: PathBuf, path: &Path) -> Option<(PathBuf, Probe)> {
+        // macOS follows 32 links, and no more.
+        let way = match self.walk(at, path, &mut (0..32)) {
+            Ok(way) => way,
+            Err(name) => return Some((name, Probe::Absent)),
+        };
+        if self.inside(&way.to).is_some() {
+            // (There is no link left. This gives the name its upper and lower case.)
+            let real = std::fs::canonicalize(&way.to).ok().filter(|real| real.is_file()).and_then(|real| self.inside(&real));
+            Some((way.name, real.map_or(Probe::Absent, Probe::Found)))
+        } else if way.by_link {
+            Some((way.name, Probe::Escapes(way.to)))
+        } else {
+            outside(way.to)
         }
     }
 
@@ -1102,9 +1224,9 @@ impl Resolver<'_> {
     /// Expand one load path (or run path) to candidate paths.
     fn expand(&self, name: &str, exe_dir: &Path, loader_dir: &Path) -> Option<PathBuf> {
         if let Some(r) = name.strip_prefix("@executable_path") {
-            Some(normalize(&exe_dir.join(r.trim_start_matches('/'))))
+            Some(exe_dir.join(r.trim_start_matches('/')))
         } else if let Some(r) = name.strip_prefix("@loader_path") {
-            Some(normalize(&loader_dir.join(r.trim_start_matches('/'))))
+            Some(loader_dir.join(r.trim_start_matches('/')))
         } else if name.starts_with('/') {
             Some(PathBuf::from(name))
         } else {
@@ -1112,16 +1234,21 @@ impl Resolver<'_> {
         }
     }
 
-    fn absolute_candidates(&self, abs: &Path) -> Vec<PathBuf> {
-        let mut v = Vec::new();
-        if abs.starts_with(&self.bundle) {
-            v.push(abs.to_path_buf());
+    /// The places to look for a path, as it is spelled, and what is there. One that the program gives in full
+    /// (`absolute`) is also looked up in each root.
+    fn places(&self, spelled: &Path, absolute: bool) -> Vec<(PathBuf, Probe)> {
+        let (bundle, roots) = self.bases.split_at(1);
+        let own = match named(spelled, if absolute { bundle } else { &self.bases }.iter()) {
+            Some((at, rest)) => self.probe(at, rest),
+            None => outside(normalize(spelled)),
+        };
+        let mut places: Vec<_> = own.into_iter().collect();
+        if absolute && !roots.is_empty() {
+            // The roots settle it, but not for the system's own libraries: those are seldom files.
+            places.retain(|(path, probe)| !matches!(probe, Probe::Outside(_)) || is_system(path));
+            places.extend(roots.iter().filter_map(|root| self.probe(root.real.clone(), spelled.strip_prefix("/").unwrap_or(spelled))));
         }
-        let stripped = abs.strip_prefix("/").unwrap_or(abs);
-        for r in &self.roots {
-            v.push(normalize(&r.join(stripped)));
-        }
-        v
+        places
     }
 
     /// Trace one entry program (an executable or a plug-in bundle hosted by `exe`).
@@ -1158,7 +1285,9 @@ impl Resolver<'_> {
                 let mut resolved: Option<PathBuf> = None;
                 let mut via = None;
                 let mut absent_before = Vec::new();
-                if is_system(&d.name) {
+                // The outcome by the places that may hold the library but can't be read.
+                let mut elsewhere = None;
+                if is_system(Path::new(&d.name)) {
                     outcome = "system";
                 } else if let Some(rest) = d.name.strip_prefix("@rpath/") {
                     if rpaths.is_empty() {
@@ -1169,13 +1298,8 @@ impl Resolver<'_> {
                             candidates.push(json!({"rpath": rp, "path": null, "status": "relative-run-path"}));
                             continue;
                         };
-                        let cands = if base.is_absolute() && !rp.starts_with('@') {
-                            self.absolute_candidates(&base.join(rest))
-                        } else {
-                            vec![normalize(&base.join(rest))]
-                        };
-                        for c in cands {
-                            match self.probe(&c) {
+                        for (c, probe) in self.places(&base.join(rest), !rp.starts_with('@')) {
+                            match probe {
                                 Probe::Found(f) => {
                                     candidates.push(json!({"rpath": rp, "path": self.rel(&c), "status": "present"}));
                                     if resolved.is_none() {
@@ -1190,9 +1314,17 @@ impl Resolver<'_> {
                                     }
                                 }
                                 Probe::Escapes(to) => {
+                                    elsewhere = elsewhere.filter(|o| *o == "undetermined").or(Some("unresolved"));
                                     candidates.push(json!({"rpath": rp, "path": self.rel(&c), "status": "escapes-bundle"}));
                                     t.findings.push(json!({"finding": "symlink-escapes-bundle", "image": self.rel(&img.path), "dependency": d.name, "target": to.display().to_string()}));
                                 }
+                                // Any other folder makes the rest uncertain. More of the same aren't
+                                // listed: a file can name thousands.
+                                Probe::Outside(o) if elsewhere.is_none() || (o == "undetermined" && elsewhere != Some(o)) => {
+                                    elsewhere = Some(o);
+                                    candidates.push(json!({"rpath": rp, "path": self.rel(&c), "status": o}));
+                                }
+                                Probe::Outside(_) => {}
                             }
                         }
                         if resolved.is_some() {
@@ -1205,14 +1337,12 @@ impl Resolver<'_> {
                             t.findings
                                 .push(json!({"finding": "skipped-rpath-entry", "image": self.rel(&img.path), "dependency": d.name, "absent": absent_before}));
                         }
+                    } else if let Some(o) = elsewhere {
+                        outcome = o;
                     }
                 } else if let Some(base) = self.expand(&d.name, &exe_dir, &loader_dir) {
-                    let cands = if d.name.starts_with('@') { vec![base] } else { self.absolute_candidates(&base) };
-                    if cands.is_empty() {
-                        outcome = "undetermined";
-                    }
-                    for c in cands {
-                        match self.probe(&c) {
+                    for (c, probe) in self.places(&base, !d.name.starts_with('@')) {
+                        match probe {
                             Probe::Found(f) => {
                                 candidates.push(json!({"path": self.rel(&c), "status": "present"}));
                                 resolved = Some(f);
@@ -1223,6 +1353,10 @@ impl Resolver<'_> {
                             Probe::Escapes(to) => {
                                 candidates.push(json!({"path": self.rel(&c), "status": "escapes-bundle"}));
                                 t.findings.push(json!({"finding": "symlink-escapes-bundle", "image": self.rel(&img.path), "dependency": d.name, "target": to.display().to_string()}));
+                            }
+                            Probe::Outside(o) => {
+                                candidates.push(json!({"path": self.rel(&c), "status": o}));
+                                outcome = o;
                             }
                         }
                     }
@@ -1277,7 +1411,7 @@ fn apple_dylibs_resolve(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
             .or_else(|| start.parent().map(Path::to_path_buf))
             .unwrap_or_default()
     };
-    let bundle_canon = std::fs::canonicalize(&bundle).map_err(|e| ToolError::io(bundle.display(), e))?;
+    let mut bases = vec![Base { given: bundle.clone(), real: std::fs::canonicalize(&bundle).map_err(|e| ToolError::io(bundle.display(), e))? }];
     let main_exe = if start.is_dir() {
         bundle_executable(&bundle).ok_or_else(|| {
             ToolError::invalid(format!("{} has no bundle executable", bundle.display()))
@@ -1286,11 +1420,21 @@ fn apple_dylibs_resolve(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
     } else {
         start.clone()
     };
-    let mut roots = Vec::new();
     for r in &p.roots {
-        roots.push(super::artifact_tools::abs_path(r, "roots entry")?);
+        let mut given = super::artifact_tools::abs_path(r, "roots entry")?;
+        // `..` behind a link goes up from where the link leads. Without the link it would be another folder.
+        if normalize(&given) != given {
+            given = std::fs::canonicalize(&given).map_err(|e| ToolError::invalid(format!("can't open the roots entry {r}: {e}")))?;
+        }
+        bases.push(Base { real: std::fs::canonicalize(&given).unwrap_or_else(|_| given.clone()), given });
     }
-    let mut res = Resolver { bundle: bundle.clone(), bundle_canon, roots, arch: p.architecture.map(DyldArch::name), max_images: p.max_images, bytes_read: 0 };
+    let arch = p.architecture.map(DyldArch::name);
+    let mut res = Resolver { bundle: bundle.clone(), bases, arch, max_images: p.max_images, bytes_read: 0 };
+    // A framework's program is usually given through its links; the loader works from the real file.
+    let main_exe = match res.places(&main_exe, false).pop() {
+        Some((_, Probe::Found(real))) => real,
+        _ => main_exe,
+    };
     let mut t = Trace::default();
     res.trace(&main_exe, &main_exe, &mut t, &ctx.cancel)?;
     // Other programs in the bundle: executables (their own @executable_path) and plug-in bundles (hosted by the main executable).
@@ -1344,12 +1488,31 @@ fn apple_dylibs_resolve(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
         ),
         Limitation::new(
             "system_libraries",
-            "Paths under /usr/lib and /System are reported as system: they normally live in the OS shared cache and are not checked on this host.",
+            "Paths under /usr/lib and /System are reported as system: they normally live in the OS shared cache and are not checked on this host. That includes a library the bundle doesn't have when the program also searches such a folder, so one that was lost from the bundle can look the same.",
         ),
     ];
-    if walked.truncated {
-        lims.push(Limitation::new("truncated", "The bundle walk hit its file or depth limit; some programs were not considered."));
+    if t.counts.contains_key("undetermined") {
+        lims.push(Limitation::new(
+            "outside_bundle",
+            "Undetermined libraries may be in a folder outside the bundle. Those folders aren't opened, so this can't say whether the libraries are there. To look on this computer, pass / in roots; to look in a copy of another disk, with the bundle in it, pass the folder of the copy.",
+        ));
     }
+    if walked.truncated {
+        lims.push(Limitation::new(
+            "truncated",
+            "The bundle walk was cut short by a file, entry or depth limit, or by entries that couldn't be read; some programs were not considered.",
+        ));
+    }
+    // Programs in a folder that couldn't be listed were never looked for.
+    lims.extend(unlisted_limitation(&walked.unlisted));
+    // A walk cut by any limit, or by a folder it couldn't list, may have missed a program, so the
+    // trace isn't complete. Partial counts the images whose loading was attempted (`images`, which
+    // records failures too); `loaded` also holds a dependency queued before `max_images` stopped it.
+    let coverage = if !walked.truncated && walked.unlisted.is_empty() {
+        Coverage::complete(t.loaded.len() as u64)
+    } else {
+        Coverage { status: CoverageStatus::Partial, examined: Some(t.images.len() as u64), total: None, next_offset: None }
+    };
     let name = bundle.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let ev = builder(
         ctx,
@@ -1365,7 +1528,7 @@ fn apple_dylibs_resolve(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
     .confidence(Confidence::Derived)
     .authority(Authority::OriginalFiles)
     .limitations(lims)
-    .coverage(Coverage::complete(t.loaded.len() as u64))
+    .coverage(coverage)
     .location(Location::new("path", bundle.display().to_string()))
     .build()?;
     Ok(ToolOutput::evidence(ev))
@@ -1375,6 +1538,7 @@ fn apple_dylibs_resolve(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
 mod tests {
     use super::super::native_common::test_support::{call, call_err, engine_with};
     use crate::Engine;
+    use craft_anything_formats::codesign;
     use craft_anything_testkit::apple as fx;
     use serde_json::json;
 
@@ -1423,6 +1587,118 @@ mod tests {
         let unsigned = engine_with("plain", &craft_anything_testkit::macho64());
         let u = call(&unsigned, "apple_signature_show", json!({}));
         assert_eq!(u["result"]["signed"], false);
+    }
+
+    fn signature_file(signature: &[u8]) -> Vec<u8> {
+        // One load command fits in the fixture's 64-byte header area.
+        let command: Vec<u8> = [0x1du32, 16, 64, signature.len() as u32].into_iter().flat_map(u32::to_le_bytes).collect();
+        let mut bytes = fx::macho_min(fx::CPU_X86_64, 2, &[command], &[]);
+        assert_eq!(bytes.len(), 64);
+        bytes.extend_from_slice(signature);
+        bytes
+    }
+
+    #[test]
+    fn signature_special_slots_ignore_bytes_past_superblob() {
+        let mut signature = fx::code_signature_blob();
+        let parsed = codesign::parse(&signature).unwrap();
+        let entitlements = parsed.blobs.iter().find(|b| b.slot == 5).unwrap();
+        // Retain the child's header, but leave its payload outside the declared signature.
+        signature[4..8].copy_from_slice(&(entitlements.offset + 8).to_be_bytes());
+        let e = engine_with("short-signature", &signature_file(&signature));
+        let r = call(&e, "apple_signature_show", json!({}));
+        assert!(r["result"]["entitlements"].is_null());
+        let special = r["result"]["hash_checks"][0]["result"]["special_slots"].as_array().unwrap();
+        assert_eq!(special.iter().find(|s| s["what"] == "entitlements").unwrap()["status"], "not-checked");
+
+        // The same complete child is still checked when it lies inside the declared extent.
+        signature[4..8].copy_from_slice(&parsed.length.to_be_bytes());
+        let e = engine_with("complete-signature", &signature_file(&signature));
+        let r = call(&e, "apple_signature_show", json!({}));
+        assert_eq!(r["result"]["entitlements"]["com.apple.security.network.client"], true);
+        let special = r["result"]["hash_checks"][0]["result"]["special_slots"].as_array().unwrap();
+        assert_eq!(special.iter().find(|s| s["what"] == "entitlements").unwrap()["status"], "mismatch");
+    }
+
+    #[test]
+    fn signature_stored_hashes_ignore_bytes_past_superblob() {
+        let mut signature = fx::assemble_superblob(&[(0, fx::code_directory_blob())]);
+        let parsed = codesign::parse(&signature).unwrap();
+        let cd = &parsed.code_directories[0];
+        let hash_offset = parsed.length - cd.offset as u32;
+        signature[cd.offset + 16..cd.offset + 20].copy_from_slice(&hash_offset.to_be_bytes());
+        signature[cd.offset + 24..cd.offset + 28].copy_from_slice(&0u32.to_be_bytes());
+        // LC_CODE_SIGNATURE includes these bytes; the superblob does not.
+        signature.extend_from_slice(&[0; 32]);
+        let e = engine_with("external-page-hash", &signature_file(&signature));
+        let r = call(&e, "apple_signature_show", json!({}));
+        let checks = &r["result"]["hash_checks"][0]["result"];
+        assert_eq!(checks["pages_unchecked"], 1);
+        assert_eq!(checks["pages_matched"], 0);
+        assert!(checks["pages_mismatched"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn signature_missing_special_hashes_are_reported() {
+        let mut signature = fx::assemble_superblob(&[(0, fx::code_directory_blob())]);
+        let parsed = codesign::parse(&signature).unwrap();
+        let cd = &parsed.code_directories[0];
+        let special_slots = 7u32;
+        let missing_bytes = special_slots * u32::from(cd.hash_size);
+        let hash_offset = parsed.length - cd.offset as u32 + missing_bytes;
+        signature[cd.offset + 16..cd.offset + 20].copy_from_slice(&hash_offset.to_be_bytes());
+        signature[cd.offset + 24..cd.offset + 28].copy_from_slice(&special_slots.to_be_bytes());
+        signature[cd.offset + 28..cd.offset + 32].copy_from_slice(&0u32.to_be_bytes());
+        // Stored special hashes start at the superblob's end, inside LC_CODE_SIGNATURE only.
+        signature.resize(signature.len() + missing_bytes as usize, 0);
+        let e = engine_with("external-special-hashes", &signature_file(&signature));
+        let r = call(&e, "apple_signature_show", json!({}));
+        let checks = &r["result"]["hash_checks"][0]["result"];
+        assert_eq!(checks["checked"], true);
+        let special = checks["special_slots"].as_array().unwrap();
+        let expected = [(-1, "info-plist"), (-2, "requirements"), (-5, "entitlements"), (-7, "der-entitlements"), (-3, "resources")];
+        assert_eq!(special.len(), expected.len());
+        for (slot, what) in expected {
+            let entry = special.iter().find(|s| s["slot"] == slot).unwrap();
+            assert_eq!(entry, &json!({"slot": slot, "what": what, "status": "not-checked", "stored": null}));
+        }
+    }
+
+    #[test]
+    fn signature_stored_hashes_stay_inside_code_directory() {
+        let mut signature = fx::code_signature_blob();
+        let parsed = codesign::parse(&signature).unwrap();
+        let cd = &parsed.code_directories[0];
+        let hash_offset = cd.length + u32::from(cd.hash_size);
+        // Both stored hashes lie beyond the CodeDirectory, inside the complete superblob.
+        assert!(cd.offset + hash_offset as usize + usize::from(cd.hash_size) <= signature.len());
+        signature[cd.offset + 16..cd.offset + 20].copy_from_slice(&hash_offset.to_be_bytes());
+        signature[cd.offset + 24..cd.offset + 28].copy_from_slice(&1u32.to_be_bytes());
+        let e = engine_with("hashes-past-code-directory", &signature_file(&signature));
+        let r = call(&e, "apple_signature_show", json!({}));
+        let checks = &r["result"]["hash_checks"][0]["result"];
+        assert_eq!(checks["checked"], true);
+        assert_eq!(checks["pages_unchecked"], 1);
+        assert_eq!(checks["pages_matched"], 0);
+        assert!(checks["pages_mismatched"].as_array().unwrap().is_empty());
+        assert_eq!(checks["special_slots"], json!([{"slot": -1, "what": "info-plist", "status": "not-checked", "stored": null}]));
+    }
+
+    #[test]
+    fn signature_special_hashes_cannot_precede_code_directory() {
+        let mut signature = fx::code_signature_blob();
+        let parsed = codesign::parse(&signature).unwrap();
+        let cd = &parsed.code_directories[0];
+        // Absolute subtraction would stay inside the superblob but precede this CodeDirectory.
+        assert!(cd.offset >= usize::from(cd.hash_size));
+        signature[cd.offset + 16..cd.offset + 20].copy_from_slice(&0u32.to_be_bytes());
+        signature[cd.offset + 24..cd.offset + 28].copy_from_slice(&1u32.to_be_bytes());
+        signature[cd.offset + 28..cd.offset + 32].copy_from_slice(&0u32.to_be_bytes());
+        let e = engine_with("hash-before-code-directory", &signature_file(&signature));
+        let r = call(&e, "apple_signature_show", json!({}));
+        let checks = &r["result"]["hash_checks"][0]["result"];
+        assert_eq!(checks["checked"], true);
+        assert_eq!(checks["special_slots"], json!([{"slot": -1, "what": "info-plist", "status": "not-checked", "stored": null}]));
     }
 
     #[test]
@@ -1509,6 +1785,35 @@ mod tests {
         assert!(call_err(&e, "apple_archive_decode", json!({"path": ka, "root": "nope"})).message.contains("root"));
     }
 
+    /// `encodeInteger:forKey:` on the archiver itself puts the number in `$top`, not among the objects.
+    #[test]
+    fn a_value_the_archiver_was_given_itself_is_read() {
+        let e = Engine::new(crate::testing::session());
+        let archive = |top: Vec<(&str, fx::P)>| {
+            let fx::P::Dict(mut entries) = fx::keyed_archive_value() else { panic!("a dictionary") };
+            entries.retain(|(k, _)| k != "$top");
+            entries.push(("$top".into(), fx::dict(top)));
+            tmp("values.archive", &fx::to_bplist(&fx::P::Dict(entries)))
+        };
+        let path = archive(vec![("version", fx::P::Int(42)), ("root", fx::P::Uid(1))]);
+        let r = call(&e, "apple_archive_decode", json!({"path": path}))["result"].clone();
+        assert_eq!((&r["top"], &r["tree"]["title"]), (&json!([{"name": "root", "object": 1}, {"name": "version", "value": 42}]), &json!("Groceries")));
+        assert_eq!(call(&e, "apple_archive_decode", json!({"path": path, "root": "version"}))["result"]["tree"], 42);
+        assert!(call_err(&e, "apple_archive_decode", json!({"path": path, "root": "nope"})).message.ends_with("root, version"));
+        let path = archive(vec![("flag", fx::P::Bool(true))]);
+        assert_eq!(call(&e, "apple_archive_decode", json!({"path": path}))["result"]["tree"], true);
+        // The entry `root` is the one to start from, also when it is a value. Data isn't listed twice.
+        let path = archive(vec![("other", fx::P::Uid(1)), ("root", fx::P::Data(vec![7; 3]))]);
+        let r = call(&e, "apple_archive_decode", json!({"path": path}))["result"].clone();
+        assert_eq!((&r["root"], &r["tree"]["$data"], r["top"].to_string().contains("BwcH")), (&json!("root"), &json!("BwcH"), false));
+        // A list leads to its objects, and stops where a saved answer couldn't be read back.
+        let path = archive(vec![("list", (0..140).fold(fx::P::Uid(1), |inner, _| fx::P::Array(vec![inner])))]);
+        let deep = call(&e, "apple_archive_decode", json!({"path": path}));
+        assert!(serde_json::from_str::<serde_json::Value>(&deep.to_string()).is_ok_and(|read| read["result"]["tree"][0][0].is_array()));
+        let path = archive(vec![("list", fx::P::Array(vec![fx::P::Uid(1)]))]);
+        assert_eq!(call(&e, "apple_archive_decode", json!({"path": path}))["result"]["tree"][0]["title"], "Groceries");
+    }
+
     #[test]
     fn asset_catalog() {
         let e = Engine::new(crate::testing::session());
@@ -1559,6 +1864,313 @@ mod tests {
         // The bundle tools also accept the bundle folder.
         let m = call(&e, "apple_macho_show", json!({"path": app}));
         assert_eq!(m["result"]["selected"]["arch"], "arm64");
+    }
+
+    /// Write an app bundle: its main program's load commands, then its other Mach-O files (path in
+    /// `Contents`, file type, load commands).
+    fn app_with(app: &std::path::Path, main: &[Vec<u8>], others: &[(&str, u32, Vec<Vec<u8>>)]) {
+        let write = |rel: &str, bytes: &[u8]| {
+            let p = app.join("Contents").join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, bytes).unwrap();
+        };
+        write("Info.plist", fx::to_xml(&fx::dict(vec![("CFBundleExecutable", fx::s("Main"))])).as_bytes());
+        write("MacOS/Main", &fx::macho_min(fx::CPU_ARM64, 2, main, &[]));
+        for (rel, filetype, commands) in others {
+            write(rel, &fx::macho_min(fx::CPU_ARM64, *filetype, commands, &[]));
+        }
+    }
+
+    /// The loader also looks in run paths that lead out of the bundle. Those folders aren't read, so a
+    /// library that may be there isn't missing, and the answer doesn't depend on this computer.
+    #[test]
+    fn a_library_that_may_be_outside_the_bundle_is_not_called_missing() {
+        let e = Engine::new(crate::testing::session());
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("Outside.app");
+        let load = |name| fx::lc_dylib(0xc, name);
+        let main = [
+            fx::lc_rpath("/usr/lib/swift"),
+            fx::lc_rpath("@executable_path/../Frameworks"),
+            fx::lc_dylib(0x8000_0018, "@rpath/libruntime.dylib"),
+            load("@rpath/Inside.dylib"),
+            load("@rpath/Lost.framework/Lost"),
+            load("@rpath/Leaving.dylib"),
+            load("@rpath/Folder/Leaving.dylib"),
+            load("@loader_path/../../../Shared/Present.dylib"),
+            load("@loader_path/../../../Shared/Absent.dylib"),
+        ];
+        let tool = |run_paths: &[&str]| -> Vec<_> {
+            let libraries = ["@rpath/libkit.dylib", "@rpath/libother.dylib", "@rpath/Leaving.dylib"];
+            run_paths.iter().map(|p| fx::lc_rpath(p)).chain(libraries.map(load)).collect()
+        };
+        let first = tool(&["/opt/kit/lib", "/usr/lib/swift", "@executable_path/../Frameworks", "/usr/lib"]);
+        let last = tool(&["/usr/lib/swift", "@executable_path/../Frameworks", "/opt/kit/lib"]);
+        // The run path itself could be opened, the library in it no longer.
+        let deep = format!("/opt/{}", "a/".repeat(505));
+        // The loader opens this one, though it is as long: it tries again without the `..`.
+        let winding = format!("/opt/{}libkit.dylib", "a/../".repeat(205));
+        let long = vec![fx::lc_rpath(&deep), load("@rpath/libkit.dylib"), load(&format!("{deep}libkit.dylib")), load(&winding)];
+        app_with(&app, &main, &[("Frameworks/Inside.dylib", 6, vec![]), ("Helpers/First", 2, first), ("Helpers/Last", 2, last), ("Helpers/Long", 2, long)]);
+        let library = fx::macho_min(fx::CPU_ARM64, 6, &[], &[]);
+        let root = dir.path().join("root");
+        for folder in [dir.path().join("Shared"), root.join("opt/kit/lib")] {
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("Present.dylib"), &library).unwrap();
+            std::fs::write(folder.join("libkit.dylib"), &library).unwrap();
+        }
+
+        let outcomes = |r: &serde_json::Value, image: &str| -> Vec<String> {
+            let image = r["result"]["images"].as_array().unwrap().iter().find(|i| i["path"] == image).unwrap();
+            image["dependencies"].as_array().unwrap().iter().map(|d| d["outcome"].as_str().unwrap().to_string()).collect()
+        };
+        let r = call(&e, "apple_dylibs_resolve", json!({"path": app}));
+        // The system keeps no frameworks where the first run path leads, so the lost one is still found out.
+        let expected = ["system", "resolved", "unresolved", "system", "system", "undetermined", "undetermined"];
+        assert_eq!(outcomes(&r, "Contents/MacOS/Main"), expected, "{}", r["result"]);
+        let helpers = ["Contents/Helpers/First", "Contents/Helpers/Last"];
+        for helper in helpers {
+            assert_eq!(outcomes(&r, helper), ["undetermined"; 3], "{helper}");
+        }
+        assert_eq!(outcomes(&r, "Contents/Helpers/Long"), ["unresolved", "unresolved", "undetermined"]);
+        assert_eq!(r["result"]["findings"], json!([]));
+        assert!(r["limitations"].as_array().unwrap().iter().any(|l| l["code"] == "outside_bundle"));
+        // With a copy of the other folder at hand, what that lacks is left to the system folders.
+        let with_root = |root: std::path::PathBuf| call(&e, "apple_dylibs_resolve", json!({"path": app, "roots": [root]}));
+        let r = with_root(root);
+        for helper in helpers {
+            assert_eq!(outcomes(&r, helper), ["resolved", "system", "system"], "{helper}");
+        }
+        // The folder outside itself may be looked at, too.
+        assert_eq!(outcomes(&with_root(dir.path().into()), "Contents/MacOS/Main")[5..], ["resolved", "unresolved"]);
+        #[cfg(unix)]
+        {
+            // `..` behind a link: this is `root` again.
+            std::fs::create_dir(dir.path().join("Links")).unwrap();
+            std::os::unix::fs::symlink(dir.path().join("Shared"), dir.path().join("Links/Shared")).unwrap();
+            assert_eq!(outcomes(&with_root(dir.path().join("Links/Shared/../root")), helpers[0])[0], "resolved");
+            // Behind nothing it is no folder, though there is one without that part.
+            let nowhere = json!({"path": app, "roots": [dir.path().join("Gone/../root")]});
+            assert!(e.call("apple_dylibs_resolve", nowhere, crate::CallOptions::new(crate::Caller::Mcp)).is_err());
+            // And this is the folder the bundle is in, under another name.
+            std::os::unix::fs::symlink(dir.path(), dir.path().join("Links/Again")).unwrap();
+            assert_eq!(outcomes(&with_root(dir.path().join("Links/Again")), "Contents/MacOS/Main")[5..], ["resolved", "unresolved"]);
+        }
+        // A link in the bundle that leads out of it isn't taken for a system library, whatever there is
+        // at its end. It doesn't settle what another folder may have.
+        #[cfg(unix)]
+        for (library, links) in [
+            (3, &[("Leaving.dylib", dir.path().join("Shared/Present.dylib").to_str().unwrap())][..]),
+            (3, &[("Leaving.dylib", dir.path().join("Shared").to_str().unwrap())]),
+            (3, &[("Leaving.dylib", dir.path().join("Shared/Absent.dylib").to_str().unwrap())]),
+            (3, &[("Leaving.dylib", "Folder/Other.dylib"), ("Folder", "../../../Nowhere")]),
+            (4, &[("Folder", "../../../Nowhere")]),
+            // The second starts from the bundle itself, not from `Frameworks`.
+            (4, &[("Folder", "../.."), ("../../Leaving.dylib", "../Nowhere.dylib")]),
+        ] {
+            let at = |name: &str| app.join("Contents/Frameworks").join(name);
+            for (name, target) in links {
+                std::os::unix::fs::symlink(target, at(name)).unwrap();
+            }
+            let r = call(&e, "apple_dylibs_resolve", json!({"path": app}));
+            assert_eq!(outcomes(&r, "Contents/MacOS/Main")[library], "unresolved", "{links:?}");
+            assert!(r["result"]["findings"].as_array().unwrap().iter().any(|f| f["finding"] == "symlink-escapes-bundle"), "{links:?}");
+            for helper in helpers {
+                assert_eq!(outcomes(&r, helper)[2], "undetermined", "{helper} {links:?}");
+            }
+            for (name, _) in links {
+                std::fs::remove_file(at(name)).unwrap();
+            }
+        }
+    }
+
+    /// The loader takes `@loader_path` from the real file, also when a framework is loaded, or
+    /// opened here, through its links.
+    #[cfg(unix)]
+    #[test]
+    fn a_framework_reached_through_its_links_finds_the_libraries_next_to_the_real_file() {
+        use std::os::unix::fs::symlink;
+        let e = Engine::new(crate::testing::session());
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("Linked.app");
+        let load = |name| fx::lc_dylib(0xc, name);
+        let kit = "Frameworks/Kit.framework/Versions/A/Kit";
+        let helper = "Frameworks/Kit.framework/Versions/A/Libraries/Helper.dylib";
+        let main = [
+            fx::lc_rpath("@executable_path/../Frameworks"),
+            load("@rpath/Kit.framework/Kit"),
+            load("@rpath/Kit.framework/Versions/Current/Kit"),
+            load("@rpath/Kit.framework/Versions/A/Kit"),
+            load("@executable_path/Beside.dylib"),
+        ];
+        let others = [(kit, 6, vec![load("@loader_path/Libraries/Helper.dylib")]), (helper, 6, vec![]), ("Real/Beside.dylib", 6, vec![])];
+        app_with(&app, &main, &others);
+        // So does a program started through a link, with `@executable_path`.
+        std::fs::rename(app.join("Contents/MacOS/Main"), app.join("Contents/Real/Main")).unwrap();
+        symlink("../Real/Main", app.join("Contents/MacOS/Main")).unwrap();
+        let framework = app.join("Contents/Frameworks/Kit.framework");
+        symlink("A", framework.join("Versions/Current")).unwrap();
+        symlink("Versions/Current/Kit", framework.join("Kit")).unwrap();
+        // The bundle itself may be given through a link too.
+        let linked_app = dir.path().join("Alias.app");
+        symlink(&app, &linked_app).unwrap();
+
+        for start in [app, linked_app, framework] {
+            let r = call(&e, "apple_dylibs_resolve", json!({"path": start}));
+            let r = &r["result"];
+            let images: Vec<&str> = r["images"].as_array().unwrap().iter().map(|i| i["path"].as_str().unwrap()).collect();
+            let kits = images.iter().filter(|p| p.ends_with("Versions/A/Kit")).count();
+            assert_eq!((kits, images.iter().filter(|p| p.ends_with("Helper.dylib")).count()), (1, 1), "{images:?}");
+            assert_eq!((&r["outcomes"]["unresolved"], &r["unreferenced_images"]), (&json!(null), &json!([])), "{r}");
+        }
+    }
+
+    /// Links are followed as the system does: from the front, so that `..` behind one goes up from where it
+    /// leads. By its text the path is another one. Links outside the bundle and `roots` aren't looked at.
+    #[cfg(unix)]
+    #[test]
+    fn a_library_named_through_a_link_and_back_up_is_looked_for_behind_the_link() {
+        use std::os::unix::fs::symlink;
+        let e = Engine::new(crate::testing::session());
+        let dir = tempfile::tempdir().unwrap();
+        // The bundle and the roots are given by a path through a link.
+        std::fs::create_dir(dir.path().join("Place")).unwrap();
+        symlink("Place", dir.path().join("Alias")).unwrap();
+        let at = |place: &str| format!("{}/Alias/{place}", dir.path().display());
+        let (kit, own) = (at("Other/Kit.dylib"), at("Up.app/Contents/Frameworks/Kit.dylib"));
+        let (looped, into) = (at("Other/Loop"), at("Into/Kit.dylib"));
+        let folders = ["Other/Folder", "Other/1/2/3/4", "Up.app/Contents/1/2/3", "root/opt/kit/lib"];
+        let mut links = vec![
+            ("Up.app/Contents/Frameworks/Folder".to_string(), at(folders[0])),
+            ("Up.app/Contents/Frameworks/Again".into(), "Folder".into()),
+            ("Up.app/Contents/Frameworks/Deeper".into(), at(folders[1])),
+            ("Up.app/Contents/Frameworks/Deep".into(), "../1/2/3".into()),
+            ("Up.app/Contents/Frameworks/Circle".into(), "Circle".into()),
+            ("Up.app/Contents/Frameworks/Loop.dylib".into(), looped.clone()),
+            ("Other/Loop".into(), "Loop".into()),
+            ("Up.app/Contents/Frameworks/Round.dylib".into(), into.clone()),
+            ("Into".into(), at("Up.app/Contents/Frameworks")),
+            ("Up.app/Contents/Frameworks/Own.dylib".into(), own.clone()),
+            ("Up.app/Contents/Frameworks/Disk.dylib".into(), "/Other/Kit.dylib".into()),
+            ("root/opt/Link".into(), "kit/lib".into()),
+            ("root/opt/Full".into(), "/opt/kit/lib".into()),
+            ("root/opt/Over".into(), "../../../opt/kit".into()),
+            ("Up.app/Contents/Frameworks/1.dylib".into(), "Kit.dylib".into()),
+        ];
+        links.extend((2..=33).map(|n| (format!("Up.app/Contents/Frameworks/{n}.dylib"), format!("{}.dylib", n - 1))));
+        // Each name with its outcome, and where a link leads out of the bundle.
+        let cases = [
+            (&*at("Up.app/Contents/Frameworks/Folder/../Kit.dylib"), "unresolved", &*kit),
+            // (out of the bundle by its text, too)
+            (&*at("Up.app/Contents/Frameworks/Deeper/../../../../Kit.dylib"), "unresolved", &*kit),
+            ("@executable_path/../Frameworks/Folder/../Kit.dylib", "unresolved", &*kit),
+            ("@rpath/Folder/../Kit.dylib", "unresolved", &*kit),
+            ("@rpath/Again/../Kit.dylib", "unresolved", &*kit),
+            ("@rpath/Loop.dylib", "unresolved", &*looped),
+            ("@rpath/Round.dylib", "unresolved", &*into),
+            ("@rpath/Disk.dylib", "unresolved", "/Other/Kit.dylib"),
+            ("@rpath/Kit.dylib", "resolved", ""),
+            ("@rpath/Own.dylib", "resolved", ""),
+            // macOS follows 32 links at most.
+            ("@rpath/32.dylib", "resolved", ""),
+            ("@rpath/33.dylib", "system", ""),
+            // There is no way through a folder that isn't there, or through a file.
+            ("@rpath/Gone/../Folder/Kit.dylib", "system", ""),
+            ("@rpath/Kit.dylib/../Folder/Kit.dylib", "system", ""),
+            // Three folders inside each other, in `Contents`.
+            ("@executable_path/../Frameworks/Deep/../../../../Top.dylib", "resolved", ""),
+            ("@executable_path/../Frameworks/Deep/../../../../Gone.dylib", "unresolved", ""),
+            ("@executable_path/../Frameworks/Circle/Kit.dylib", "unresolved", ""),
+            // A root is the `/` of its disk, for a link too.
+            ("/opt/Link/../Far.dylib", "resolved", ""),
+            ("/../opt/Link/../Far.dylib", "resolved", ""),
+            ("/opt/Full/../Far.dylib", "resolved", ""),
+            ("/opt/Over/Far.dylib", "resolved", ""),
+        ];
+        let mut main = vec![fx::lc_rpath("@executable_path/../Frameworks"), fx::lc_rpath("/usr/lib/swift"), fx::lc_dylib(0xc, &into)];
+        main.extend(cases.map(|(name, ..)| fx::lc_dylib(0xc, name)));
+        main.push(fx::lc_dylib(0xc, "@rpath/kit.dylib"));
+        let app = dir.path().join("Alias/Up.app");
+        app_with(&app, &main, &[("Frameworks/Kit.dylib", 6, vec![]), ("../Top.dylib", 6, vec![])]);
+        let any_case = app.join("contents").exists();
+        for folder in folders {
+            std::fs::create_dir_all(at(folder)).unwrap();
+        }
+        for (link, to) in &links {
+            symlink(to, at(link)).unwrap();
+        }
+        let library = fx::macho_min(fx::CPU_ARM64, 6, &[], &[]);
+        std::fs::write(at("root/opt/kit/Far.dylib"), fx::macho_min(fx::CPU_ARM64, 6, &[fx::lc_dylib(0xc, "@loader_path/lib/Next.dylib")], &[])).unwrap();
+        std::fs::write(at("root/opt/kit/lib/Next.dylib"), &library).unwrap();
+
+        let resolve = |roots: &[&str]| call(&e, "apple_dylibs_resolve", json!({"path": app, "roots": roots}))["result"].take();
+        let library_of = |r: &serde_json::Value, name: &str| -> serde_json::Value {
+            r["images"][0]["dependencies"].as_array().unwrap().iter().find(|d| d["name"] == name).unwrap().clone()
+        };
+        for there in [false, true] {
+            if there {
+                std::fs::write(&kit, &library).unwrap();
+            }
+            let r = resolve(&[&at("root")]);
+            for (name, outcome, _) in cases {
+                assert_eq!(library_of(&r, name)["outcome"], outcome, "{name}: {r}");
+            }
+            let left: Vec<_> = r["findings"].as_array().unwrap().iter().map(|f| (f["dependency"].as_str().unwrap(), f["target"].as_str().unwrap())).collect();
+            let expected: Vec<_> = cases.iter().filter(|(.., to)| !to.is_empty()).map(|(name, _, to)| (*name, *to)).collect();
+            assert_eq!(left, expected);
+            let places = |name: &str| library_of(&r, name)["candidates"].clone();
+            assert_eq!(places(cases[14].0), json!([{"path": "Top.dylib", "status": "present"}]));
+            assert_eq!(places(cases[12].0)[0]["path"], "Contents/Frameworks/Gone/../Folder/Kit.dylib");
+            // Each file once, under its real name, also where another case (`kit.dylib`) opens it.
+            assert_eq!(library_of(&r, "@rpath/kit.dylib")["outcome"], if any_case { "resolved" } else { "system" });
+            let images: Vec<_> = r["images"].as_array().unwrap().iter().map(|i| i["path"].as_str().unwrap()).collect();
+            let far = [at("root/opt/kit/Far.dylib"), at("root/opt/kit/lib/Next.dylib")];
+            assert_eq!(images, ["Contents/MacOS/Main", "Contents/Frameworks/Kit.dylib", "Top.dylib", &far[0], &far[1]]);
+            // The folder that the bundle is in as a copy of a disk, and the other one in it.
+            let r = resolve(&[&at(""), &at("root")]);
+            for (name, missing) in [("@rpath/Disk.dylib", "system"), (cases[0].0, "unresolved"), ("/opt/Full/../Far.dylib", "resolved")] {
+                assert_eq!(library_of(&r, name)["outcome"], if there { "resolved" } else { missing }, "{name}: {r}");
+            }
+        }
+        // A link outside leads into the bundle, on this computer.
+        assert_eq!(library_of(&resolve(&[]), &into)["outcome"], "undetermined");
+    }
+
+    /// Both bundle walks read only `truncated`: a folder that couldn't be listed was "a limit",
+    /// with neither its name nor the reason, and the dylib trace still said it was complete.
+    #[test]
+    fn a_bundle_folder_that_cant_be_listed_is_named_with_its_reason() {
+        use super::super::artifact_tools::walk_testing::{assert_names_unlisted, close, unlisted_message};
+        let e = Engine::new(crate::testing::session());
+        let dir = tempfile::tempdir().unwrap();
+        let ui = dir.path().join("Interface");
+        std::fs::create_dir_all(ui.join("Closed")).unwrap();
+        std::fs::write(ui.join("Window.nib"), fx::keyed_nib()).unwrap();
+        std::fs::write(ui.join("Closed/Second.nib"), fx::keyed_nib()).unwrap();
+        let app = fx::write_app_bundle(dir.path());
+        std::fs::create_dir_all(app.join("Contents/Closed")).unwrap();
+        std::fs::write(app.join("Contents/Closed/Tool"), fx::macho_min(fx::CPU_ARM64, 2, &[], &[])).unwrap();
+
+        let nibs = call(&e, "apple_nib_decode", json!({"path": ui}));
+        assert_eq!(
+            (nibs["result"]["documents_total"].clone(), nibs["coverage"]["status"].clone(), unlisted_message(&nibs)),
+            (json!(2), json!("complete"), None)
+        );
+        let dylibs = call(&e, "apple_dylibs_resolve", json!({"path": app}));
+        assert_eq!((dylibs["coverage"]["status"].clone(), unlisted_message(&dylibs)), (json!("complete"), None));
+        assert!(dylibs["result"]["images"].as_array().unwrap().iter().any(|i| i["path"] == "Contents/Closed/Tool"), "{}", dylibs["result"]);
+
+        let Some(closed_ui) = close(&ui.join("Closed")) else { return };
+        let Some(closed_app) = close(&app.join("Contents/Closed")) else { return };
+        let nibs = e.call("apple_nib_decode", json!({"path": ui}), crate::CallOptions::new(crate::Caller::Mcp));
+        let dylibs = e.call("apple_dylibs_resolve", json!({"path": app}), crate::CallOptions::new(crate::Caller::Mcp));
+        drop((closed_ui, closed_app));
+        let (nibs, dylibs) = (nibs.unwrap().to_json(), dylibs.unwrap().to_json());
+        assert_eq!(nibs["result"]["documents_total"], 1, "{nibs}");
+        assert_names_unlisted(&nibs, "Closed");
+        assert!(!dylibs["result"]["images"].as_array().unwrap().iter().any(|i| i["path"] == "Contents/Closed/Tool"));
+        assert_names_unlisted(&dylibs, "Contents/Closed");
+        assert!(dylibs["limitations"].as_array().unwrap().iter().any(|l| l["code"] == "truncated"), "{dylibs}");
     }
 
     #[test]

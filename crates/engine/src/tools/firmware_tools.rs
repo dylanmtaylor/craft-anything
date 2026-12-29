@@ -13,7 +13,7 @@ use craft_anything_formats::{decompress, tarcpio, zip};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 pub fn specs() -> Vec<ToolSpec> {
@@ -300,14 +300,21 @@ impl Writer<'_> {
         }
     }
 
-    /// Write one output; false when it was skipped (limits, name clash, unsafe path).
-    fn write(&mut self, rel: &[String], data: &[u8], meta: Value, level: u32) -> bool {
-        let shown = rel.join("/");
-        if self.files >= self.max_files || data.len() as u64 > self.remaining() {
+    fn permits(&mut self, rel: &[String], bytes: u64) -> bool {
+        if self.files >= self.max_files || bytes > self.remaining() {
             self.truncated = true;
-            self.skip(&shown, "output file or byte limit reached");
+            self.skip(&rel.join("/"), "output file or byte limit reached");
             return false;
         }
+        true
+    }
+
+    /// Write one output; false when it was skipped (limits, name clash, unsafe path).
+    fn write(&mut self, rel: &[String], data: &[u8], meta: Value, level: u32) -> bool {
+        if !self.permits(rel, data.len() as u64) {
+            return false;
+        }
+        let shown = rel.join("/");
         match write_new_file(self.root, rel, data) {
             Ok(_) => {
                 self.files += 1;
@@ -333,6 +340,20 @@ impl Writer<'_> {
 
 /// Unpacked output: (relative path, bytes, action, folder for what is carved out of it).
 type Produced = (Vec<String>, Vec<u8>, &'static str, Vec<String>);
+
+fn write_produced(w: &mut Writer<'_>, jobs: &mut Vec<Job>, output: Produced, mut meta: Value, parent: &str, level: u32) {
+    let (rel, data, action, scan_dir) = output;
+    if let Value::Object(object) = &mut meta {
+        object.insert("parent".into(), json!(parent));
+        if action != "carved" {
+            object.insert("offset".into(), Value::Null);
+        }
+    }
+    let shown = rel.join("/");
+    if w.write(&rel, &data, meta, level) && !data.is_empty() {
+        jobs.push(Job { data, dir: scan_dir, level, parent: shown, base: 0 });
+    }
+}
 
 fn child(dir: &[String], name: String) -> Vec<String> {
     let mut v = dir.to_vec();
@@ -376,6 +397,7 @@ fn firmware_image_extract(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
     let mut jobs = vec![Job { data: data.to_vec(), dir: Vec::new(), level: 0, parent: "<input>".into(), base }];
     let mut scanned = 0usize;
     let mut scan_truncated = false;
+    let mut member_scan_truncated = false;
     while let Some(job) = jobs.pop() {
         ctx.cancel.check()?;
         scanned += 1;
@@ -386,6 +408,8 @@ fn firmware_image_extract(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
         }
         scan_truncated |= scan.truncated;
         let regions = scan.regions;
+        // Later bzip2 streams an earlier region already read (pbzip2 writes one stream per chunk).
+        let mut read_with_earlier: BTreeSet<usize> = BTreeSet::new();
         for (k, r) in regions.iter().enumerate() {
             ctx.cancel.check()?;
             let start = usize::try_from(r.offset).unwrap_or(usize::MAX);
@@ -401,6 +425,10 @@ fn firmware_image_extract(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
             }
             if r.unpack == Unpack::Carve {
                 *not_unpacked.entry(r.kind).or_default() += 1;
+                continue;
+            }
+            // Carved above, and its data is already in the earlier region's output.
+            if r.kind == "bzip2" && read_with_earlier.contains(&start) {
                 continue;
             }
             let level = job.level + 1;
@@ -430,7 +458,23 @@ fn firmware_image_extract(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
                     decompress_into(&mut produced, &sub, decompress::lzma(slice, w.remaining()).map_err(|e| e.to_string()), &mut w, &label)
                 }
                 (Unpack::Decompress, "bzip2") => {
-                    decompress_into(&mut produced, &sub, decompress::bzip2(slice, w.remaining()).map_err(|e| e.to_string()), &mut w, &label)
+                    // The streams after this one continue its data (a tar can span them), so read
+                    // them together, from here to the end of the data.
+                    let cancel = ctx.cancel.clone();
+                    let streams = decompress::bzip2_streams(job.data.get(start..).unwrap_or(slice), w.remaining(), &|| cancel.is_cancelled());
+                    ctx.cancel.check()?;
+                    let streams = streams.map(|read| {
+                        read_with_earlier.extend(read.starts.iter().map(|s| start + s));
+                        if let Some((at, e)) = read.failed {
+                            let offset = r.offset.saturating_add(job.base).saturating_add(u64::try_from(at).unwrap_or(u64::MAX));
+                            w.skip(
+                                &format!("{label}.extracted"),
+                                format!("the bzip2 stream at {offset:#x} can't be read ({e}); the streams before it were kept"),
+                            );
+                        }
+                        read.out
+                    });
+                    decompress_into(&mut produced, &sub, streams.map_err(|e| e.to_string()), &mut w, &label)
                 }
                 (Unpack::Decompress, "zstd") => {
                     decompress_into(&mut produced, &sub, decompress::zstd(slice, w.remaining()).map_err(|e| e.to_string()), &mut w, &label)
@@ -446,8 +490,8 @@ fn firmware_image_extract(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
                             for wmsg in &fsimg.warnings {
                                 w.skip(&format!("{label}.extracted"), format!("{kind}: {wmsg}"));
                             }
-                            let mut wrote_any = false;
-                            for e in &fsimg.entries {
+                            let mut has_files = false;
+                            for e in fsimg.entries {
                                 ctx.cancel.check()?;
                                 if e.kind != FsKind::File {
                                     if e.kind == FsKind::Symlink {
@@ -455,7 +499,8 @@ fn firmware_image_extract(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
                                     }
                                     continue;
                                 }
-                                let Some(d) = &e.data else {
+                                has_files = true;
+                                let Some(d) = e.data else {
                                     w.skip(&format!("{label}.extracted/{}", e.path), "file data not recovered");
                                     continue;
                                 };
@@ -463,13 +508,12 @@ fn firmware_image_extract(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
                                     Ok(c) => {
                                         let mut rel = sub.clone();
                                         rel.extend(c.iter().cloned());
-                                        produced.push((rel, d.clone(), "filesystem-file", member_dir(&sub, &c)));
-                                        wrote_any = true;
+                                        produced.push((rel, d, "filesystem-file", member_dir(&sub, &c)));
                                     }
                                     Err(why) => w.skip(&format!("{label}.extracted/{}", e.path), format!("refused: {why}")),
                                 }
                             }
-                            if !wrote_any && fsimg.entries.iter().all(|e| e.kind != FsKind::File) {
+                            if !has_files {
                                 *not_unpacked.entry(r.kind).or_default() += 1;
                             }
                         }
@@ -478,17 +522,33 @@ fn firmware_image_extract(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
                 }
                 (Unpack::Members, "zip") => match zip::parse(slice, p.max_output_files.saturating_mul(2)) {
                     Ok(z) => {
+                        member_scan_truncated |= z.truncated;
                         for e in z.entries.iter().filter(|e| !e.is_dir) {
                             ctx.cancel.check()?;
-                            match (safe_components(&e.name), zip::read_entry(slice, e, w.remaining())) {
-                                (Ok(c), Ok(d)) => {
-                                    let mut rel = sub.clone();
-                                    rel.extend(c.iter().cloned());
-                                    let scan_dir = member_dir(&sub, &c);
-                                    produced.push((rel, d, "member", scan_dir));
+                            let shown = format!("{label}.extracted/{}", e.name);
+                            let c = match safe_components(&e.name) {
+                                Ok(c) => c,
+                                Err(why) => {
+                                    w.skip(&shown, format!("refused: {why}"));
+                                    continue;
                                 }
-                                (Err(why), _) => w.skip(&format!("{label}.extracted/{}", e.name), format!("refused: {why}")),
-                                (_, Err(err)) => w.skip(&format!("{label}.extracted/{}", e.name), err.to_string()),
+                            };
+                            let mut rel = sub.clone();
+                            rel.extend(c.iter().cloned());
+                            if !w.permits(&rel, e.uncompressed_size) {
+                                continue;
+                            }
+                            match zip::read_entry(slice, e, w.remaining()) {
+                                Ok(d) => {
+                                    let scan_dir = member_dir(&sub, &c);
+                                    // Charge this member before decoding the next one. Failed writes
+                                    // leave the budget available to later members.
+                                    write_produced(&mut w, &mut jobs, (rel, d, "member", scan_dir), meta("member"), &parent_rel, level);
+                                }
+                                Err(err) => {
+                                    w.truncated |= matches!(&err, zip::ZipError::TooLarge(_));
+                                    w.skip(&shown, err.to_string());
+                                }
                             }
                         }
                     }
@@ -498,6 +558,7 @@ fn firmware_image_extract(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
                     let listing = if kind == "tar" { tarcpio::tar(slice, p.max_output_files) } else { tarcpio::cpio(slice, p.max_output_files) };
                     match listing {
                         Some(l) => {
+                            member_scan_truncated |= l.truncated;
                             for m in &l.members {
                                 ctx.cancel.check()?;
                                 let shown = format!("{label}.extracted/{}", m.name);
@@ -549,18 +610,9 @@ fn firmware_image_extract(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
                 }
                 _ => {}
             }
-            for (rel, d, action, scan_dir) in produced {
-                let mut m = meta(action);
-                if let Value::Object(o) = &mut m {
-                    o.insert("parent".into(), json!(parent_rel));
-                    if action != "carved" {
-                        o.insert("offset".into(), Value::Null);
-                    }
-                }
-                let shown = rel.join("/");
-                if w.write(&rel, &d, m, level) && !d.is_empty() {
-                    jobs.push(Job { data: d, dir: scan_dir, level, parent: shown, base: 0 });
-                }
+            for output in produced {
+                let m = meta(output.2);
+                write_produced(&mut w, &mut jobs, output, m, &parent_rel, level);
             }
         }
     }
@@ -613,7 +665,13 @@ fn firmware_image_extract(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
             format!("A scan stopped at max_regions={}; extract smaller ranges to recover omitted regions.", ScanOptions::default().max_regions),
         ));
     }
-    let truncated = w.truncated || scan_truncated;
+    if member_scan_truncated {
+        lims.push(Limitation::new(
+            "truncated",
+            "An archive member scan stopped early; inspect the archive or raise max_output_files if the member limit was reached.",
+        ));
+    }
+    let truncated = w.truncated || scan_truncated || member_scan_truncated;
     let complete = !truncated && w.skipped.is_empty() && deeper_than_limit == 0;
     let ev = builder(
         ctx,
@@ -761,6 +819,51 @@ mod tests {
             assert_eq!(got, content, "{kind}");
             std::fs::remove_dir_all(&out).unwrap();
         }
+    }
+
+    /// pbzip2 writes a `.bz2` as one stream per chunk, and what's inside (a tar, say) runs across
+    /// them: the streams are decompressed together, once, not each on its own.
+    #[test]
+    fn concatenated_bzip2_streams_unpack_as_one() {
+        // `b"first stream\n"` and `b"second stream\n"`, each compressed by Python 3.13's `bz2.compress`.
+        let hex = |s: &str| (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect::<Vec<u8>>();
+        let mut data = hex("425a68393141592653592a045d3800000251800010400023221c002000310030201a62730b4908271e2ee48a70a1205408ba70");
+        data.extend(hex("425a683931415926535984529094000005d180001040002e039c0020002200d0d040d0340504bd384f1e1e2ee48a70a12108a52128"));
+        let p = craft_anything_testkit::temp_file("data.bz2", &data);
+        let e = Engine::new(crate::testing::session());
+        let out = fresh_out("bz");
+        let v = call(&e, "firmware_image_extract", json!({"path": p, "output_directory": out}));
+        let outputs = v["result"]["outputs"].to_string();
+        assert_eq!(std::fs::read(out.join("0-bzip2.extracted/decompressed.bin")).unwrap_or_default(), b"first stream\nsecond stream\n", "{outputs}");
+        let decompressed = v["result"]["outputs"].as_array().unwrap().iter().filter(|o| o["action"] == "decompressed").count();
+        assert_eq!(decompressed, 1, "the second stream isn't unpacked again on its own: {outputs}");
+        let carved: Vec<u64> =
+            v["result"]["outputs"].as_array().unwrap().iter().filter(|o| o["action"] == "carved").filter_map(|o| o["offset"].as_u64()).collect();
+        assert_eq!(carved, [0, 51], "each stream's compressed bytes are carved: {outputs}");
+        assert_eq!(v["coverage"]["status"], "complete");
+        std::fs::remove_dir_all(&out).unwrap();
+    }
+
+    /// A later stream that can't be read keeps what the streams before it gave, says so, and is
+    /// tried only once more on its own, not with every stream after it again.
+    #[test]
+    fn a_damaged_later_bzip2_stream_keeps_the_earlier_ones_and_says_so() {
+        let hex = |s: &str| (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect::<Vec<u8>>();
+        let first = hex("425a68393141592653592a045d3800000251800010400023221c002000310030201a62730b4908271e2ee48a70a1205408ba70");
+        let second = hex("425a683931415926535984529094000005d180001040002e039c0020002200d0d040d0340504bd384f1e1e2ee48a70a12108a52128");
+        let data = [first.clone(), first.clone(), second[..second.len() - 6].to_vec()].concat();
+        let p = craft_anything_testkit::temp_file("cut.bz2", &data);
+        let e = Engine::new(crate::testing::session());
+        let out = fresh_out("bz-cut");
+        let v = call(&e, "firmware_image_extract", json!({"path": p, "output_directory": out}));
+        let outputs = v["result"]["outputs"].to_string();
+        assert_eq!(std::fs::read(out.join("0-bzip2.extracted/decompressed.bin")).unwrap_or_default(), b"first stream\nfirst stream\n", "{outputs}");
+        let skipped = v["result"]["skipped"].to_string();
+        assert!(skipped.contains("the bzip2 stream at 0x66 can't be read") && skipped.contains("the streams before it were kept"), "{skipped}");
+        assert_eq!(v["coverage"]["status"], "partial");
+        let decompressed = v["result"]["outputs"].as_array().unwrap().iter().filter(|o| o["action"] == "decompressed").count();
+        assert_eq!(decompressed, 1, "the second stream, read with the first, isn't decoded again: {outputs}");
+        std::fs::remove_dir_all(&out).unwrap();
     }
 
     #[test]

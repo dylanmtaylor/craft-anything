@@ -62,7 +62,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "Ask JEB to decompile one type or method (upstream decompile_code_item) by item_address, optionally inside unit_path. The output is JEB's, recorded as external evidence.",
             "Ask JEB to turn one class or method back into readable code.",
             Toolset::Android,
-            Effects::NETWORK_EVIDENCE,
+            Effects::NETWORK_EVIDENCE.union(Effects::CARRIES_TARGET_CONTENT),
             Requires::Nothing,
             schema_of::<DecompileParams>,
             android_jeb_decompile,
@@ -544,7 +544,10 @@ fn engines_jeb_check(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     let ep = endpoint_from_settings(ctx)?;
     let mut c = Client::new(ep.clone(), p.timeout_secs, ctx.cancel.clone())?;
     let server = c.initialize()?;
-    let tools = c.request("tools/list", json!({})).unwrap_or(Value::Null);
+    let tools = c.request("tools/list", json!({})).unwrap_or_else(|e| {
+        log::warn!("the JEB server's tool list couldn't be read: {}", e.message);
+        Value::Null
+    });
     let names: Vec<String> = tools
         .get("tools")
         .and_then(Value::as_array)
@@ -814,8 +817,9 @@ mod tests {
         assert_eq!(err.code, ErrorCode::EngineMissing);
         assert!(err.message.contains("not configured"));
         assert!(err.remediation.unwrap().contains("jeb_url"));
-        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let e = engine(Some(format!("http://127.0.0.1:{port}/mcp")));
+        // Nothing listens on port 1, and binding port 0 never hands it out, so no stand-in server
+        // beside this test can answer there (a port freed by a dropped listener could be reused).
+        let e = engine(Some("http://127.0.0.1:1/mcp".into()));
         assert_eq!(call(&e, "engines_jeb_check", json!({})).unwrap_err().code, ErrorCode::EngineMissing);
         for bad in [
             "http://10.0.0.1:8425/mcp",

@@ -22,7 +22,11 @@ pub fn specs() -> Vec<ToolSpec> {
             beginner: "Actually run the program in a safe, watched sandbox and see what it does on screen and which files it touches.",
             toolset: Toolset::Runtime,
             // Runs code from the target -> consent-gated.
-            effects: Effects::MUTATES_SESSION.union(Effects::WRITES_FILESYSTEM).union(Effects::LAUNCHES_PROCESS).union(Effects::EXECUTES_FOREIGN_CODE),
+            effects: Effects::MUTATES_SESSION
+                .union(Effects::WRITES_FILESYSTEM)
+                .union(Effects::LAUNCHES_PROCESS)
+                .union(Effects::EXECUTES_FOREIGN_CODE)
+                .union(Effects::CARRIES_TARGET_CONTENT),
             requires: Requires::Nothing,
             input_schema: schema_of::<CaptureParams>,
             run: runtime_walkthrough_record,
@@ -33,7 +37,7 @@ pub fn specs() -> Vec<ToolSpec> {
             summary: "Compare two runtime_walkthrough_record evidence records dimension by dimension (terminal, exit, filesystem, events) and report what changed. Pure; no program is run.",
             beginner: "See what differs between two runs of a program.",
             toolset: Toolset::Runtime,
-            effects: Effects::EVIDENCE,
+            effects: Effects::EVIDENCE.union(Effects::CARRIES_TARGET_CONTENT),
             requires: Requires::Nothing,
             input_schema: schema_of::<CompareParams>,
             run: runtime_captures_compare,
@@ -452,9 +456,24 @@ fn runtime_walkthrough_record(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOu
 #[serde(deny_unknown_fields)]
 pub struct CompareParams {
     /// The first run: runtime_walkthrough_record evidence (inline, {"kind":"saved",…} or a bare id).
+    #[schemars(schema_with = "evidence_input_schema")]
     pub left: Value,
     /// The second run, in the same forms.
+    #[schemars(schema_with = "evidence_input_schema")]
     pub right: Value,
+}
+
+/// A bare evidence id or the inline evidence object, as `resolve_evidence_input` reads it.
+///
+/// The schema says so: a client that meets a boolean property schema can drop the whole
+/// `tools/list` (Claude Code does), and a bare `serde_json::Value` renders as one.
+fn evidence_input_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "anyOf": [
+            { "type": "string" },
+            { "type": "object" }
+        ]
+    })
 }
 
 #[derive(Debug, Serialize)]
@@ -620,7 +639,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), ignore)]
+    #[cfg_attr(windows, ignore)]
     fn capture_and_compare_echo() {
         if craft_anything_platform::which::which("sh").is_none() {
             return;

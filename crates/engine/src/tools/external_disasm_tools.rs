@@ -7,7 +7,7 @@
 use super::native_common::{params_json, spec};
 use super::static_input::{self, builder};
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
-use craft_anything_evidence::{Authority, Confidence, Coverage, Limitation, Subject, ToolError};
+use craft_anything_evidence::{Authority, Confidence, Coverage, ErrorCode, Limitation, Subject, ToolError};
 use craft_anything_platform::{Output, Process};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -23,7 +23,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "Run the installed objdump (GNU binutils or llvm-objdump) for one operation on a file (absolute path or the active target): file_headers, private_headers, section_headers, symbols, dynamic_symbols, relocations, dwarf (GNU only; debuginfod disabled), disassemble or disassemble_all (optionally between start_address and stop_address), or architectures (no file needed). Returns the raw text paged by lines, with the exit status and stderr. Optional engine: the built-in disassembler needs nothing installed.",
             "See what the objdump tool says about a program.",
             Toolset::Native,
-            Effects::NATIVE_EVIDENCE,
+            Effects::NATIVE_EVIDENCE.union(Effects::CARRIES_TARGET_CONTENT),
             Requires::Engine("objdump"),
             schema_of::<ObjdumpParams>,
             native_objdump_run,
@@ -34,7 +34,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "Run one read-only Rizin command against a file (absolute path or the active target) with user settings and scripts disabled (`rizin -N -q -c <command> <file>`; the file is opened read-only). Commands are checked against an allow-list of read-only families: information (i…), printing and disassembly (p…, x…), analysis (a…), search (/…), seek (s…), flags (f…), comments (C…), types (t…) and help (?…). Shell escapes, writes, file opening, debugging, scripts, configuration changes, pipes, redirects and command chaining are refused. Returns the raw text paged by lines. Optional engine.",
             "Ask the Rizin reverse-engineering tool a read-only question about a program.",
             Toolset::Native,
-            Effects::NATIVE_EVIDENCE,
+            Effects::NATIVE_EVIDENCE.union(Effects::CARRIES_TARGET_CONTENT),
             Requires::Engine("rizin"),
             schema_of::<RizinParams>,
             native_rizin_command_run,
@@ -45,7 +45,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "Decompile a .NET assembly (absolute path or the active target) with the installed ILSpy command line (ilspycmd): operation decompile gives C# for the whole assembly, or for one type with type_name (`Namespace.Type`, nested types as `Outer+Inner`); il gives the whole assembly's IL; list_types lists its classes, interfaces, structs, delegates and enums. Its update check is turned off, so it never goes online. Returns the raw text paged by lines. Optional engine: the built-in .NET tools need nothing installed.",
             "Turn a .NET program back into readable C# with ILSpy.",
             Toolset::Managed,
-            Effects::NATIVE_EVIDENCE,
+            Effects::NATIVE_EVIDENCE.union(Effects::CARRIES_TARGET_CONTENT),
             Requires::Engine("ilspy"),
             schema_of::<IlspyParams>,
             managed_ilspy_decompile,
@@ -153,11 +153,27 @@ pub(super) fn input_file(ctx: &Ctx<'_>, path: Option<&str>) -> Result<(PathBuf, 
 }
 
 pub(super) fn locate(ctx: &Ctx<'_>, id: &str) -> Result<PathBuf, ToolError> {
+    locate_as(ctx, id, ErrorCode::FeatureMissing)
+}
+
+/// [`locate`], refusing with `code`.
+pub(super) fn locate_as(ctx: &Ctx<'_>, id: &str, code: ErrorCode) -> Result<PathBuf, ToolError> {
     let s = &ctx.session.settings;
-    craft_anything_engines::locate(id, &s.engines.tools, &s.engine_store_dir()).ok_or_else(|| {
-        ToolError::unavailable(format!("{} is not installed.", craft_anything_engines::display_name(id)))
-            .with_remediation(format!("Install {} and set its path in Settings → Engines.", craft_anything_engines::display_name(id)))
+    // The lookup `Requires::Engine` and `engines_list` use, so they agree on what runs.
+    s.engine_path(id).ok_or_else(|| {
+        // The same words as a tool that requires the engine: they say what's wrong with a path
+        // that's set (missing, or a folder without the program) and whether Settings installs it.
+        let (reason, remediation) = s.engine_not_found(id);
+        ToolError::new(code, reason).with_remediation(remediation)
     })
+}
+
+/// For an optional engine that wasn't found: what's wrong with the path set for it in Settings →
+/// Engines, or `None` when no path is set (then "not installed" is the whole story).
+pub(super) fn set_path_problem(ctx: &Ctx<'_>, id: &str) -> Option<String> {
+    use craft_anything_engines::ToolPathLookup;
+    let s = &ctx.session.settings;
+    s.engines.tools.override_for(id).map(|_| s.engine_not_found(id).0)
 }
 
 /// How to run a located engine: a `.jar` (a single-file install) with the configured Java

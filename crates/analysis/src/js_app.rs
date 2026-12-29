@@ -35,11 +35,13 @@ pub struct AppInput {
 pub struct AppOptions {
     pub limits: js::Limits,
     pub max_nodes: usize,
+    /// Analyse the scripts in `node_modules` folders too.
+    pub include_node_modules: bool,
 }
 
 impl Default for AppOptions {
     fn default() -> Self {
-        AppOptions { limits: js::Limits::default(), max_nodes: 25_000 }
+        AppOptions { limits: js::Limits::default(), max_nodes: 25_000, include_node_modules: false }
     }
 }
 
@@ -164,7 +166,17 @@ pub struct SourceMapRef {
     #[serde(default)]
     pub sources: Vec<String>,
     #[serde(default)]
+    pub sources_truncated: bool,
+    /// Index-map sections that pointed at an external map nobody read, so the sources they would
+    /// add are unknown (not absent).
+    #[serde(default)]
+    pub external_sections: usize,
+    #[serde(default)]
     pub sources_with_content: usize,
+    /// The map is referenced by a script, or sits beside one, but couldn't be read (malformed, an
+    /// undecodable data URL, or listed but not loaded), so its sources are unknown.
+    #[serde(default)]
+    pub unreadable: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -231,9 +243,77 @@ pub fn dir_of(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(d, _)| d)
 }
 
+/// Return the path component before any `?` query or `#` fragment.
+fn strip_query_fragment(raw: &str) -> &str {
+    raw.split(['?', '#']).next().unwrap_or(raw)
+}
+
+/// Whether `s` ends with ASCII `suffix`, case-insensitively without allocating.
+fn ends_with_ascii_ci(s: &str, suffix: &str) -> bool {
+    let sb = s.as_bytes();
+    let eb = suffix.as_bytes();
+    sb.len() >= eb.len() && sb[sb.len() - eb.len()..].eq_ignore_ascii_case(eb)
+}
+
+/// Whether `raw` is a scheme (`https:`, `data:`, `blob:`) or scheme-relative external HTML reference.
+///
+/// The scheme is read before the first `/`, `?` or `#` (RFC 3986 section 3.1), so a query that
+/// carries a URL (`./boot.js?origin=https://...`) stays local. A single letter before `:` is a
+/// Windows drive, not a scheme.
+fn is_external_html_ref(raw: &str) -> bool {
+    if raw.starts_with("//") {
+        return true;
+    }
+    let head = raw.split(['/', '?', '#']).next().unwrap_or(raw);
+    head.split_once(':').is_some_and(|(scheme, _)| {
+        let mut chars = scheme.chars();
+        scheme.len() > 1 && chars.next().is_some_and(|c| c.is_ascii_alphabetic()) && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    })
+}
+
+/// An HTML URL attribute as a browser reads it (WHATWG URL parsing): leading and trailing C0
+/// controls and spaces removed, then every ASCII tab and newline.
+fn html_url(raw: &str) -> std::borrow::Cow<'_, str> {
+    let trimmed = raw.trim_matches(|c: char| c <= ' ');
+    if trimmed.contains(['\t', '\n', '\r']) { trimmed.chars().filter(|c| !matches!(c, '\t' | '\n' | '\r')).collect::<String>().into() } else { trimmed.into() }
+}
+
+/// `p` without a `file://` prefix, in any letter case (URL schemes are case-insensitive). An empty
+/// authority and `localhost` name this computer, so `file://localhost/ui/x` is `/ui/x` like
+/// `file:///ui/x`; another host is left in place.
+fn strip_file_url(p: &str) -> std::borrow::Cow<'_, str> {
+    let Some(rest) = p.get(..7).filter(|s| s.eq_ignore_ascii_case("file://")).map(|_| &p[7..]) else { return p.into() };
+    let (host, path) = rest.split_at(rest.find(['/', '\\']).unwrap_or(rest.len()));
+    if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+        return rest.into();
+    }
+    if path.is_empty() {
+        return "/".into();
+    }
+    if let Some(tail) = path.strip_prefix('\\') {
+        return format!("/{tail}").into();
+    }
+    path.into()
+}
+
+/// Whether a path names a folder: it ends in `/` or in a `.` or `..` segment (`./boot.js/.`).
+fn names_a_folder(p: &str) -> bool {
+    p.ends_with(['/', '\\']) || matches!(p.rsplit(['/', '\\']).next(), Some("." | ".."))
+}
+
+/// Whether a window's `loadURL`/`loadFile` target is remote: it has a URL scheme other than `file:`.
+fn is_remote_load(target: &str) -> bool {
+    is_external_html_ref(target) && !target.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("file:"))
+}
+
+/// Whether `path` sits in a `node_modules` folder (a whole directory segment, not `my_node_modules`).
+pub fn in_node_modules(path: &str) -> bool {
+    path.rsplit_once('/').is_some_and(|(dir, _)| dir.split('/').any(|s| s == "node_modules"))
+}
+
 /// Join and normalise; `None` when the result would escape the root.
 pub fn join_rel(base_dir: &str, rel: &str) -> Option<String> {
-    let rel = rel.split(['?', '#']).next().unwrap_or(rel);
+    let rel = strip_query_fragment(rel);
     let mut parts: Vec<&str> = if rel.starts_with('/') { Vec::new() } else { base_dir.split('/').filter(|p| !p.is_empty()).collect() };
     for p in rel.split(['/', '\\']) {
         match p {
@@ -249,57 +329,157 @@ pub fn join_rel(base_dir: &str, rel: &str) -> Option<String> {
 
 const SCRIPT_EXTS: &[&str] = &[".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".mts", ".cts"];
 
+/// Whether `path` names a TypeScript type-declaration file (`.d.ts`, `.d.mts`, `.d.cts`).
+fn is_ts_declaration(path: &str) -> bool {
+    ends_with_ascii_ci(path, ".d.ts") || ends_with_ascii_ci(path, ".d.mts") || ends_with_ascii_ci(path, ".d.cts")
+}
+
+/// Map a compiled JavaScript specifier path (`.js`, `.mjs`, `.cjs`, `.jsx`) to its TypeScript
+/// source counterparts when analysing an unbuilt source tree.
+fn ts_source_fallbacks(path: &str) -> Vec<String> {
+    if let Some(stem) = path.strip_suffix(".js") {
+        vec![format!("{stem}.ts"), format!("{stem}.tsx")]
+    } else if let Some(stem) = path.strip_suffix(".mjs") {
+        vec![format!("{stem}.mts")]
+    } else if let Some(stem) = path.strip_suffix(".cjs") {
+        vec![format!("{stem}.cts")]
+    } else if let Some(stem) = path.strip_suffix(".jsx") {
+        vec![format!("{stem}.tsx")]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Whether `path` is an executable JavaScript or TypeScript module rather than a declaration file.
 pub fn is_script(path: &str) -> bool {
-    let l = path.to_ascii_lowercase();
-    SCRIPT_EXTS.iter().any(|e| l.ends_with(e)) && !l.ends_with(".d.ts")
+    SCRIPT_EXTS.iter().any(|e| ends_with_ascii_ci(path, e)) && !is_ts_declaration(path)
 }
 
 fn is_html(path: &str) -> bool {
-    let l = path.to_ascii_lowercase();
-    l.ends_with(".html") || l.ends_with(".htm")
+    ends_with_ascii_ci(path, ".html") || ends_with_ascii_ci(path, ".htm")
+}
+
+#[derive(Clone, Copy)]
+enum TailMatch<'a> {
+    None,
+    One(&'a str),
+    Ambiguous,
 }
 
 struct Resolver<'a> {
     files: &'a BTreeSet<String>,
+    /// Every whole-segment tail of a resolvable app file, built on the first tail lookup.
+    tails: std::cell::OnceCell<HashMap<&'a str, TailMatch<'a>>>,
 }
 
-impl Resolver<'_> {
+impl<'a> Resolver<'a> {
+    fn new(files: &'a BTreeSet<String>) -> Self {
+        Resolver { files, tails: std::cell::OnceCell::new() }
+    }
+
+    /// The one app file whose path is `t` or ends with `/t`. Dependency files under
+    /// `node_modules/` aren't the app's own and declaration files aren't modules: neither matches.
+    fn unique_tail(&self, t: &str) -> TailMatch<'a> {
+        if t.is_empty() {
+            return TailMatch::None;
+        }
+        let tails = self.tails.get_or_init(|| {
+            let files: &'a BTreeSet<String> = self.files;
+            let mut tails: HashMap<&'a str, TailMatch<'a>> = HashMap::new();
+            for f in files.iter().filter(|f| !in_node_modules(f) && !is_ts_declaration(f)) {
+                let mut rest = f.as_str();
+                loop {
+                    tails.entry(rest).and_modify(|m| *m = TailMatch::Ambiguous).or_insert(TailMatch::One(f));
+                    match rest.split_once('/') {
+                        Some((_, after)) => rest = after,
+                        None => break,
+                    }
+                }
+            }
+            tails
+        });
+        tails.get(t).copied().unwrap_or(TailMatch::None)
+    }
+
     fn resolve(&self, from_dir: &str, spec: &str) -> Option<String> {
         if !(spec.starts_with('.') || spec.starts_with('/')) {
             return None;
         }
         let base = join_rel(from_dir, spec)?;
-        let candidates = [
-            base.clone(),
+        let mut candidates = vec![base.clone()];
+        candidates.extend(ts_source_fallbacks(&base));
+        candidates.extend([
             format!("{base}.js"),
             format!("{base}.mjs"),
             format!("{base}.cjs"),
             format!("{base}.ts"),
             format!("{base}.tsx"),
+            format!("{base}.mts"),
+            format!("{base}.cts"),
             format!("{base}.jsx"),
             format!("{base}.json"),
             format!("{base}/index.js"),
-            format!("{base}/index.ts"),
             format!("{base}/index.mjs"),
-        ];
-        candidates.into_iter().find(|c| self.files.contains(c))
+            format!("{base}/index.cjs"),
+            format!("{base}/index.ts"),
+            format!("{base}/index.tsx"),
+            format!("{base}/index.mts"),
+            format!("{base}/index.cts"),
+            format!("{base}/index.jsx"),
+        ]);
+        candidates.into_iter().find(|c| !is_ts_declaration(c) && self.files.contains(c))
     }
 
-    /// A path written in code (`preload.js`, `renderer/index.html`), tried from the module's
-    /// folder first and then from the app root.
+    /// A path written in code (`preload.js`, `renderer/index.html`), trying exact direct and unique
+    /// exact-tail matches before TypeScript source counterparts.
     fn resolve_path(&self, module_dir: &str, root: &str, p: &str) -> Option<String> {
-        let p = p.trim_start_matches("file://");
+        let path = strip_file_url(strip_query_fragment(p));
+        let p = path.as_ref();
+        // A folder is never the file it would name without its last `/`, `.` or `..`.
+        if names_a_folder(p) {
+            return None;
+        }
         for base in [module_dir, root] {
             if let Some(j) = join_rel(base, p)
+                && !is_ts_declaration(&j)
                 && self.files.contains(&j)
             {
                 return Some(j);
             }
         }
-        // Last resort: a unique file with that tail.
-        let tail = p.trim_start_matches("./").trim_start_matches('/');
-        let hits: Vec<&String> = self.files.iter().filter(|f| f.ends_with(&format!("/{tail}")) || f.as_str() == tail).collect();
-        if hits.len() == 1 { hits.first().map(|s| (*s).clone()) } else { None }
+        // `./chunks/./bridge.js` and `chunks/bridge.js` are the same tail; a path that climbs
+        // above where it starts (`../x.js`) names no tail at all.
+        let tail = join_rel("", p);
+        if let Some(t) = &tail {
+            match self.unique_tail(t) {
+                TailMatch::One(hit) => return Some(hit.to_string()),
+                TailMatch::Ambiguous => return None,
+                TailMatch::None => {}
+            }
+        }
+        for base in [module_dir, root] {
+            if let Some(j) = join_rel(base, p)
+                && let Some(ts) = ts_source_fallbacks(&j).into_iter().find(|c| !is_ts_declaration(c) && self.files.contains(c))
+            {
+                return Some(ts);
+            }
+        }
+        // Last resort: a unique TypeScript source counterpart across all fallback extensions.
+        let tail = tail?;
+        let mut hit: Option<&str> = None;
+        for fb in ts_source_fallbacks(&tail) {
+            match self.unique_tail(&fb) {
+                TailMatch::Ambiguous => return None,
+                TailMatch::One(path) => {
+                    if hit.is_some() {
+                        return None;
+                    }
+                    hit = Some(path);
+                }
+                TailMatch::None => {}
+            }
+        }
+        hit.map(str::to_string)
     }
 }
 
@@ -312,6 +492,7 @@ struct Builder {
     edges: BTreeSet<Edge>,
     max_nodes: usize,
     dropped_nodes: usize,
+    dropped_edges: usize,
 }
 
 impl Builder {
@@ -331,15 +512,34 @@ impl Builder {
     fn edge(&mut self, from: Option<&str>, to: Option<&str>, kind: &str) {
         if let (Some(f), Some(t)) = (from, to)
             && f != t
-            && self.edges.len() < self.max_nodes.saturating_mul(4)
         {
-            self.edges.insert(Edge { from: f.into(), to: t.into(), kind: kind.into() });
+            let edge = Edge { from: f.into(), to: t.into(), kind: kind.into() };
+            if self.edges.len() >= self.max_nodes.saturating_mul(4) {
+                // A repeated edge is already represented; only a new edge the cap turns away is dropped.
+                if !self.edges.contains(&edge) {
+                    self.dropped_edges += 1;
+                }
+                return;
+            }
+            self.edges.insert(edge);
         }
     }
 }
 
 fn module_id(path: &str) -> String {
     format!("module:{path}")
+}
+
+/// Most rows kept of each list that shows where something is used: endpoints, routes and the like.
+const MAX_ROWS: usize = 10_000;
+
+/// Adds a row to one of these lists, or counts it under the list's name when the list is full.
+fn push_row(out: &mut Vec<Value>, dropped: &mut BTreeMap<&'static str, usize>, list: &'static str, row: impl FnOnce() -> Value) {
+    if out.len() < MAX_ROWS {
+        out.push(row());
+    } else {
+        *dropped.entry(list).or_default() += 1;
+    }
 }
 
 fn fn_id(module: &str, name: &str, line: u32) -> String {
@@ -360,7 +560,7 @@ struct Analysed {
 /// Build the application graph.
 pub fn analyze_application(input: &AppInput, opts: &AppOptions, cancelled: &dyn Fn() -> bool) -> Result<AppGraph, Cancelled> {
     let file_set: BTreeSet<String> = input.files.iter().map(|f| f.path.clone()).chain(input.listing.iter().map(|(p, _)| p.clone())).collect();
-    let resolver = Resolver { files: &file_set };
+    let resolver = Resolver::new(&file_set);
     let mut g = AppGraph { label: input.label.clone(), input_format: input.format.clone(), ..Default::default() };
     for n in &input.notes {
         g.limitations.push(("input".into(), n.clone()));
@@ -371,10 +571,18 @@ pub fn analyze_application(input: &AppInput, opts: &AppOptions, cancelled: &dyn 
     let mut pkg_root = String::new();
     let mut pkgs: Vec<&AppFile> =
         input.files.iter().filter(|f| f.path.ends_with("package.json") && (f.path == "package.json" || f.path.ends_with("/package.json"))).collect();
-    pkgs.sort_by_key(|f| (f.path.contains("node_modules/"), f.path.matches('/').count()));
+    pkgs.sort_by_key(|f| (in_node_modules(&f.path), f.path.matches('/').count()));
     for f in &pkgs {
-        let Ok(v) = serde_json::from_slice::<Value>(&f.bytes) else { continue };
-        if f.path.contains("node_modules/") {
+        let v = match serde_json::from_slice::<Value>(&f.bytes) {
+            Ok(v) => v,
+            Err(e) => {
+                if !in_node_modules(&f.path) {
+                    g.limitations.push(("package.json".into(), format!("{} is not valid JSON: {e}", f.path)));
+                }
+                continue;
+            }
+        };
+        if in_node_modules(&f.path) {
             if vendor_pkgs.len() < 5000 {
                 vendor_pkgs.push(json!({"name": v.get("name"), "version": v.get("version"), "source": "package-json", "path": f.path}));
             }
@@ -400,7 +608,7 @@ pub fn analyze_application(input: &AppInput, opts: &AppOptions, cancelled: &dyn 
         if i % 8 == 0 && cancelled() {
             return Err(Cancelled);
         }
-        if f.path.contains("node_modules/") {
+        if in_node_modules(&f.path) && !opts.include_node_modules {
             continue;
         }
         if is_script(&f.path) {
@@ -430,7 +638,12 @@ pub fn analyze_application(input: &AppInput, opts: &AppOptions, cancelled: &dyn 
         }
     }
 
-    let mut b = Builder { nodes: Vec::new(), index: HashMap::new(), edges: BTreeSet::new(), max_nodes: opts.max_nodes.max(16), dropped_nodes: 0 };
+    // The app's own modules come first, with the facts found in them: a cap cuts the dependencies'.
+    analysed.sort_by_key(|a| in_node_modules(&a.path));
+    let own_modules = analysed.partition_point(|a| !in_node_modules(&a.path));
+
+    let mut b =
+        Builder { nodes: Vec::new(), index: HashMap::new(), edges: BTreeSet::new(), max_nodes: opts.max_nodes.max(16), dropped_nodes: 0, dropped_edges: 0 };
     let pkg_node = g.package.as_ref().map(|p| {
         let name = p.get("name").and_then(Value::as_str).unwrap_or("package").to_string();
         b.node(format!("package:{name}"), "package", name, p.get("path").and_then(Value::as_str), None, json!({"version": p.get("version")}))
@@ -438,11 +651,14 @@ pub fn analyze_application(input: &AppInput, opts: &AppOptions, cancelled: &dyn 
     let pkg_node = pkg_node.flatten();
 
     // Module nodes first (so they survive a node cap).
-    for a in &analysed {
-        let kind = if a.html.is_some() { "html" } else { "module" };
-        let id = b.node(module_id(&a.path), kind, a.path.clone(), Some(&a.path), None, Value::Null);
-        b.edge(pkg_node.as_deref(), id.as_deref(), "contains");
-    }
+    let module_nodes = |b: &mut Builder, modules: &[Analysed]| {
+        for a in modules {
+            let kind = if a.html.is_some() { "html" } else { "module" };
+            let id = b.node(module_id(&a.path), kind, a.path.clone(), Some(&a.path), None, Value::Null);
+            b.edge(pkg_node.as_deref(), id.as_deref(), "contains");
+        }
+    };
+    module_nodes(&mut b, &analysed[..own_modules]);
 
     // ---- entry points and roles ----
     let main = g
@@ -464,21 +680,26 @@ pub fn analyze_application(input: &AppInput, opts: &AppOptions, cancelled: &dyn 
     for a in &analysed {
         let dir = dir_of(a.host.as_deref().unwrap_or(&a.path)).to_string();
         let mut v = Vec::new();
-        for imp in a.facts.imports.iter().take(2000) {
+        for imp in a.facts.imports.iter() {
             let resolved = if imp.literal { resolver.resolve(&dir, &imp.specifier) } else { None };
             v.push(ResolvedImport { kind: imp.kind.clone(), specifier: imp.specifier.clone(), resolved, line: imp.line });
         }
         if let Some(h) = &a.html {
             for s in &h.scripts {
                 if let Some(src) = &s.src
-                    && !src.contains("://")
+                    && let url = html_url(src)
+                    && !is_external_html_ref(&url)
                 {
-                    let r = join_rel(&dir, src).filter(|p| file_set.contains(p)).or_else(|| resolver.resolve_path(&dir, &pkg_root, src));
+                    let r = resolver.resolve_path(&dir, &pkg_root, &url);
                     v.push(ResolvedImport { kind: "html-script".into(), specifier: src.clone(), resolved: r, line: s.line });
                 }
             }
             for p in &h.preloads {
-                let r = join_rel(&dir, p).filter(|x| file_set.contains(x));
+                let url = html_url(p);
+                let r = (!is_external_html_ref(&url) && !names_a_folder(strip_query_fragment(&url)))
+                    .then(|| join_rel(&dir, &url))
+                    .flatten()
+                    .and_then(|j| std::iter::once(j.clone()).chain(ts_source_fallbacks(&j)).find(|c| !is_ts_declaration(c) && file_set.contains(c)));
                 v.push(ResolvedImport { kind: "modulepreload".into(), specifier: p.clone(), resolved: r, line: 0 });
             }
         }
@@ -499,34 +720,48 @@ pub fn analyze_application(input: &AppInput, opts: &AppOptions, cancelled: &dyn 
         }
         for l in &a.facts.loads {
             if let Some(t) = &l.target
-                && !t.starts_with("http")
+                && !is_remote_load(t)
                 && let Some(r) = resolver.resolve_path(&dir, &pkg_root, t)
             {
                 renderer_roots.push(r);
             }
         }
     }
-    let has_electron = analysed.iter().any(|a| a.facts.imports.iter().any(|i| i.specifier == "electron" || i.specifier.starts_with("electron/")))
+    let own = || analysed.iter().filter(|a| !in_node_modules(&a.path));
+    let has_electron = own().any(|a| a.facts.imports.iter().any(|i| i.specifier == "electron" || i.specifier.starts_with("electron/")))
         || g.package.as_ref().is_some_and(|p| !p.get("electron_dependency").unwrap_or(&Value::Null).is_null());
-    let pages: Vec<String> = if has_electron { Vec::new() } else { analysed.iter().filter(|a| a.html.is_some()).map(|a| a.path.clone()).collect() };
+    let pages: Vec<String> = if has_electron { Vec::new() } else { own().filter(|a| a.html.is_some()).map(|a| a.path.clone()).collect() };
 
+    let starts_worker = |kind: &str| matches!(kind, "worker" | "service-worker" | "utility-process");
     let assign = |roots: &[String], role: &str, roles: &mut HashMap<String, String>| {
-        let mut q: VecDeque<String> = roots.iter().cloned().collect();
-        let mut seen = 0usize;
-        while let Some(p) = q.pop_front() {
-            seen += 1;
-            if seen > 100_000 || roles.contains_key(&p) {
-                continue;
+        let mut q = VecDeque::new();
+        let mut remaining = 100_000usize;
+        let mut enqueue = |p: &str, q: &mut VecDeque<String>, roles: &mut HashMap<String, String>| {
+            if remaining == 0 || roles.contains_key(p) {
+                return;
             }
-            roles.insert(p.clone(), role.to_string());
+            remaining -= 1;
+            // Mark discovered modules before enqueueing: repeated imports must not
+            // consume the traversal budget or grow the queue with duplicate paths.
+            roles.insert(p.to_string(), role.to_string());
+            q.push_back(p.to_string());
+        };
+        for p in roots {
+            enqueue(p, &mut q, roles);
+        }
+        while let Some(p) = q.pop_front() {
             for imp in resolved_imports.get(&p).into_iter().flatten() {
+                // Spawn edges connect execution contexts; ordinary imports share a role.
+                if starts_worker(&imp.kind) {
+                    continue;
+                }
                 if let Some(r) = &imp.resolved {
-                    q.push_back(r.clone());
+                    enqueue(r, &mut q, roles);
                 }
             }
             // Inline scripts of a page share its role.
             for a in analysed.iter().filter(|a| a.host.as_deref() == Some(p.as_str())) {
-                q.push_back(a.path.clone());
+                enqueue(&a.path, &mut q, roles);
             }
         }
     };
@@ -539,7 +774,7 @@ pub fn analyze_application(input: &AppInput, opts: &AppOptions, cancelled: &dyn 
     let mut workers = Vec::new();
     for a in &analysed {
         for imp in resolved_imports.get(&a.path).into_iter().flatten() {
-            if matches!(imp.kind.as_str(), "worker" | "service-worker" | "utility-process")
+            if starts_worker(&imp.kind)
                 && let Some(r) = &imp.resolved
             {
                 workers.push(r.clone());
@@ -568,14 +803,18 @@ pub fn analyze_application(input: &AppInput, opts: &AppOptions, cancelled: &dyn 
 
     // ---- per-module facts into the graph ----
     let mut channels: BTreeMap<String, IpcChannel> = BTreeMap::new();
+    let mut dropped_rows: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut exposed_keys: Vec<ExposedKey> = Vec::new();
-    let mut bundlers: BTreeSet<String> = BTreeSet::new();
+    let bundlers: BTreeSet<String> = own().flat_map(|a| a.bundle.bundlers.iter().cloned()).collect();
     let mut dynamic_channels = 0usize;
     // Calls like `window.api.invoke("channel")` only count when `api` is an exposed bridge key.
     let bridge_keys: BTreeSet<String> = analysed.iter().flat_map(|a| a.facts.exposed.iter().filter_map(|e| e.key.clone())).collect();
-    for a in &analysed {
+    for (i, a) in analysed.iter().enumerate() {
         if cancelled() {
             return Err(Cancelled);
+        }
+        if i == own_modules {
+            module_nodes(&mut b, &analysed[i..]);
         }
         let m = a.path.as_str();
         let mid = module_id(m);
@@ -585,7 +824,11 @@ pub fn analyze_application(input: &AppInput, opts: &AppOptions, cancelled: &dyn 
         for imp in resolved_imports.get(m).into_iter().flatten() {
             let to = match &imp.resolved {
                 Some(r) => Some(module_id(r)),
-                None if !imp.specifier.starts_with('.') && !imp.specifier.starts_with('/') && !imp.specifier.contains('{') => {
+                None if !matches!(imp.kind.as_str(), "html-script" | "modulepreload")
+                    && !imp.specifier.starts_with('.')
+                    && !imp.specifier.starts_with('/')
+                    && !imp.specifier.contains('{') =>
+                {
                     let pkg = package_name(&imp.specifier);
                     b.node(format!("external:{pkg}"), "external", pkg.clone(), None, None, Value::Null)
                 }
@@ -712,7 +955,7 @@ pub fn analyze_application(input: &AppInput, opts: &AppOptions, cancelled: &dyn 
                 f.loads.iter().filter(|l| l.receiver.is_none() || l.receiver == w.binding || f.windows.len() == 1).filter_map(|l| l.target.clone()).collect();
             let mut resolved_loads = Vec::new();
             for t in &loads {
-                if let Some(r) = resolver.resolve_path(dir_of(m), &pkg_root, t) {
+                if let Some(r) = (!is_remote_load(t)).then(|| resolver.resolve_path(dir_of(m), &pkg_root, t)).flatten() {
                     b.edge(wid.as_deref(), Some(&module_id(&r)), "loads");
                     resolved_loads.push(r);
                 } else {
@@ -734,33 +977,29 @@ pub fn analyze_application(input: &AppInput, opts: &AppOptions, cancelled: &dyn 
             };
             let eid = b.node(format!("endpoint:{label}"), "endpoint", label.clone(), None, None, json!({"api": e.api, "literal": e.literal}));
             b.edge(Some(&fnode(e.function.as_deref())), eid.as_deref(), if e.api == "literal" { "mentions" } else { "requests" });
-            if g.endpoints.len() < 10_000 {
-                g.endpoints.push(json!({"url": e.url, "method": e.method, "api": e.api, "literal": e.literal, "module": m, "line": e.line, "function": e.function, "role": role}));
-            }
+            let row = || json!({"url": e.url, "method": e.method, "api": e.api, "literal": e.literal, "module": m, "line": e.line, "function": e.function, "role": role});
+            push_row(&mut g.endpoints, &mut dropped_rows, "endpoints", row);
         }
         for r in &f.routes {
             let rid = b.node(format!("route:{}", r.path), "route", r.path.clone(), Some(m), Some(r.line), json!({"source": r.source, "method": r.method}));
             b.edge(Some(&mid), rid.as_deref(), "declares-route");
-            if g.routes.len() < 10_000 {
-                g.routes.push(json!({"path": r.path, "source": r.source, "method": r.method, "module": m, "line": r.line}));
-            }
+            let row = || json!({"path": r.path, "source": r.source, "method": r.method, "module": m, "line": r.line});
+            push_row(&mut g.routes, &mut dropped_rows, "routes", row);
         }
         for o in &f.api_operations {
-            if g.api_operations.len() < 10_000 {
-                g.api_operations.push(json!({"protocol": o.protocol, "kind": o.kind, "name": o.name, "url": o.url, "literal": o.literal, "source": o.source, "confidence": "inferred", "module": m, "line": o.line, "function": o.function, "role": role}));
-            }
+            let row = || json!({"protocol": o.protocol, "kind": o.kind, "name": o.name, "url": o.url, "literal": o.literal, "source": o.source, "confidence": "inferred", "module": m, "line": o.line, "function": o.function, "role": role});
+            push_row(&mut g.api_operations, &mut dropped_rows, "api_operations", row);
         }
-        for (list, kind, out) in [(&f.storage, "storage", &mut g.storage), (&f.effects, "effect", &mut g.effects)] {
-            for u in list {
+        for (uses, kind, list, out) in [(&f.storage, "storage", "storage", &mut g.storage), (&f.effects, "effect", "effects", &mut g.effects)] {
+            for u in uses {
                 let label = match &u.arg {
                     Some(a) if kind == "storage" => format!("{} {a}", u.api),
                     _ => u.api.clone(),
                 };
                 let nid = b.node(format!("{kind}:{label}"), kind, label, None, None, Value::Null);
                 b.edge(Some(&fnode(u.function.as_deref())), nid.as_deref(), "uses");
-                if out.len() < 10_000 {
-                    out.push(json!({"api": u.api, "arg": u.arg, "module": m, "line": u.line, "function": u.function, "role": role}));
-                }
+                let row = || json!({"api": u.api, "arg": u.arg, "module": m, "line": u.line, "function": u.function, "role": role});
+                push_row(out, &mut dropped_rows, list, row);
             }
         }
         for e in &f.events {
@@ -781,9 +1020,6 @@ pub fn analyze_application(input: &AppInput, opts: &AppOptions, cancelled: &dyn 
             g.vendors.push(json!({"name": v.name, "version": v.version, "source": v.source, "module": m}));
         }
         // Bundles.
-        for bn in &a.bundle.bundlers {
-            bundlers.insert(bn.clone());
-        }
         let mut bundle_modules = Vec::new();
         for bm in &a.bundle.modules {
             let bid = b.node(
@@ -923,6 +1159,7 @@ pub fn analyze_application(input: &AppInput, opts: &AppOptions, cancelled: &dyn 
     }
 
     // Source maps.
+    let mut source_budget = craft_anything_formats::sourcemap::InventoryLimits::default();
     for a in &analysed {
         let Some(url) = &a.facts.source_map_url else { continue };
         let mut r = SourceMapRef { script: a.path.clone(), url: url.chars().take(256).collect(), ..Default::default() };
@@ -936,29 +1173,39 @@ pub fn analyze_application(input: &AppInput, opts: &AppOptions, cancelled: &dyn 
         };
         if let Some(bytes) = map_bytes {
             r.present = true;
-            if let Ok(map) = craft_anything_formats::sourcemap::parse(&bytes, craft_anything_formats::sourcemap::Limits::default()) {
-                r.sources = map.all_sources().into_iter().take(5000).collect();
-                r.sources_with_content = map.sources_content.iter().filter(|c| c.is_some()).count();
-            }
+            read_source_map(&mut r, &bytes, &a.path, &mut source_budget, &mut g.limitations);
             if let Some(res) = &r.resolved {
                 let to = b.node(module_id(res), "source-map", res.clone(), Some(res), None, Value::Null);
                 b.edge(Some(&module_id(&a.path)), to.as_deref(), "source-map");
             }
+        } else if r.inline {
+            mark_unreadable(&mut r, &a.path, "its data URL could not be decoded", &mut g.limitations);
         } else {
-            r.present = file_set.contains(r.resolved.as_deref().unwrap_or(""));
+            let resolved = r.resolved.as_deref().unwrap_or("");
+            r.present = file_set.contains(resolved) || input.listing.iter().any(|(p, _)| unprefixed(p) == resolved);
+            if r.present {
+                mark_unreadable(&mut r, &a.path, "it was listed but not loaded", &mut g.limitations);
+            }
         }
         g.source_maps.push(r);
     }
-    // Stand-alone .map files without a comment pointing at them.
+    // Stand-alone .map files without a comment pointing at them. Only one beside a script that was
+    // analysed is read: another (beside a page, a level, a stylesheet) may not be a source map at
+    // all, or its code may not ship.
     for (p, _) in &input.listing {
-        if p.ends_with(".map") && !p.contains("node_modules/") && !g.source_maps.iter().any(|s| s.resolved.as_deref() == Some(p.as_str())) {
-            g.source_maps.push(SourceMapRef {
-                script: p.trim_end_matches(".map").to_string(),
-                url: String::new(),
-                resolved: Some(p.clone()),
-                present: true,
-                ..Default::default()
-            });
+        let path = unprefixed(p);
+        if let Some(script) = path.strip_suffix(".map")
+            && (opts.include_node_modules || !in_node_modules(path))
+            && !g.source_maps.iter().any(|s| s.resolved.as_deref() == Some(path))
+        {
+            let mut r = SourceMapRef { script: script.to_string(), resolved: Some(path.to_string()), present: true, ..Default::default() };
+            if is_script(script) && analysed.iter().any(|a| a.path == script) {
+                match input.files.iter().find(|f| f.path == path) {
+                    Some(f) => read_source_map(&mut r, &f.bytes, script, &mut source_budget, &mut g.limitations),
+                    None => mark_unreadable(&mut r, script, "it was listed but not loaded", &mut g.limitations),
+                }
+            }
+            g.source_maps.push(r);
         }
     }
     // Native binaries present in the listing.
@@ -970,9 +1217,40 @@ pub fn analyze_application(input: &AppInput, opts: &AppOptions, cancelled: &dyn 
     }
     g.vendors.extend(vendor_pkgs);
     g.bundlers = bundlers.into_iter().collect();
+    let mut truncated_kinds = BTreeSet::new();
+    let mut truncated_modules = 0usize;
+    for a in &analysed {
+        if !a.facts.truncated.is_empty() {
+            truncated_modules += 1;
+            truncated_kinds.extend(a.facts.truncated.iter().cloned());
+        }
+    }
+    if !truncated_kinds.is_empty() {
+        g.limitations.push((
+            "facts_truncated".into(),
+            format!(
+                "{truncated_modules} source file(s) had per-module lists cut at their limits, so the graph may miss some of these: {}.",
+                truncated_kinds.into_iter().collect::<Vec<_>>().join(", ")
+            ),
+        ));
+    }
     if b.dropped_nodes > 0 {
         g.limitations
             .push(("node_cap".into(), format!("{} graph nodes were dropped at the {}-node cap; raise max_nodes to keep them.", b.dropped_nodes, b.max_nodes)));
+    }
+    if b.dropped_edges > 0 {
+        g.limitations.push((
+            "edge_cap".into(),
+            format!(
+                "{} graph edges were dropped at the {} edge cap (4 x max_nodes); raise max_nodes to keep them.",
+                b.dropped_edges,
+                b.max_nodes.saturating_mul(4)
+            ),
+        ));
+    }
+    if !dropped_rows.is_empty() {
+        let lists: Vec<String> = dropped_rows.iter().map(|(list, n)| format!("{list} ({n})")).collect();
+        g.limitations.push(("list_cap".into(), format!("Each list holds {MAX_ROWS} rows at most. Rows left out: {}.", lists.join(", "))));
     }
     let lexed = g.modules.iter().filter(|m| m.parse_mode == Some(js::ParseMode::Lexer)).count();
     if lexed > 0 {
@@ -1099,9 +1377,97 @@ pub(crate) mod tests_support {
     }
 }
 
+/// Read a map's sources into `r`, sharing `budget` across the application's maps. A map that
+/// can't be read leaves its sources unknown, never confirmed absent.
+fn read_source_map(
+    r: &mut SourceMapRef,
+    bytes: &[u8],
+    script: &str,
+    budget: &mut craft_anything_formats::sourcemap::InventoryLimits,
+    limitations: &mut Vec<(String, String)>,
+) {
+    use craft_anything_formats::sourcemap::{Limits, SourceMapError, parse, parse_sources};
+    let map = match parse(bytes, Limits::default()) {
+        // The mappings or section offsets are broken, but the list of sources may still be
+        // whole, and the list is all that is kept here.
+        Err(SourceMapError::BadMappings(_) | SourceMapError::BadSections) => parse_sources(bytes, Limits::default()).inspect(|_| {
+            limitations.push((
+                "source_map_mappings_unreadable".into(),
+                format!("The source map for {script} has malformed mappings or section offsets; its sources are listed, but its mappings were not read."),
+            ));
+        }),
+        read => read,
+    };
+    match map {
+        Ok(map) => {
+            let inventory = map.source_inventory(craft_anything_formats::sourcemap::InventoryLimits {
+                max_sources: budget.max_sources.min(5000),
+                max_bytes: budget.max_bytes,
+            });
+            budget.max_sources = budget.max_sources.saturating_sub(inventory.sources.len());
+            budget.max_bytes = inventory.sources.iter().fold(budget.max_bytes, |left, source| left.saturating_sub(source.len()));
+            r.sources = inventory.sources;
+            r.sources_truncated = inventory.truncated;
+            r.external_sections = inventory.external_sections;
+            if r.sources_truncated {
+                limitations.push((
+                    "source_map_inventory_truncated".into(),
+                    format!("Some source paths for {script} could not be retained within the source-map inventory limits."),
+                ));
+            }
+            if r.external_sections > 0 {
+                limitations.push((
+                    "source_map_external_sections".into(),
+                    format!("The source map for {script} points at {} external map(s) that weren't read, so its sources are incomplete.", r.external_sections),
+                ));
+            }
+            r.sources_with_content = count_sources_with_content(&map);
+        }
+        // Refused at one of the parser's limits: incomplete rather than unreadable.
+        Err(e) if is_limit(&e) => {
+            r.sources_truncated = true;
+            limitations.push((
+                "source_map_inventory_truncated".into(),
+                format!("The source map for {script} was not read within the source-map limits ({e}), so its sources are not listed."),
+            ));
+        }
+        Err(e) => mark_unreadable(r, script, &format!("it is malformed ({e})"), limitations),
+    }
+}
+
+/// Count embedded `sourcesContent` entries across a source map and its nested inline `sections`.
+fn count_sources_with_content(root: &craft_anything_formats::sourcemap::SourceMap) -> usize {
+    let mut stack = vec![root];
+    let mut count = 0usize;
+    while let Some(map) = stack.pop() {
+        count = count.saturating_add(map.sources_content.iter().filter(|c| c.is_some()).count());
+        for (_, _, sub) in &map.sections {
+            stack.push(sub);
+        }
+    }
+    count
+}
+
+fn mark_unreadable(r: &mut SourceMapRef, script: &str, why: &str, limitations: &mut Vec<(String, String)>) {
+    r.unreadable = true;
+    limitations.push(("source_map_unreadable".into(), format!("The source map for {script} could not be read: {why}. Its sources are not listed.")));
+}
+
+/// An archive may list `./dist/a.js.map` and load it as `dist/a.js.map`: the ZIP reader trims every
+/// leading `./` from the paths it loads, and this trims them the same way.
+fn unprefixed(listed: &str) -> &str {
+    listed.trim_start_matches("./")
+}
+
+/// A refusal at one of the source-map parser's limits, as opposed to a map that is malformed.
+fn is_limit(e: &craft_anything_formats::sourcemap::SourceMapError) -> bool {
+    use craft_anything_formats::sourcemap::SourceMapError as E;
+    matches!(e, E::TooLarge(..) | E::TooManySegments(_) | E::TooManyLines(_) | E::LineAllocationFailed | E::TooDeep(_) | E::TooManyEntries(_))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::tests_support::notes_graph;
+    use super::tests_support::{graph_of, notes_graph};
     use super::*;
     use craft_anything_testkit::electron as fx;
 
@@ -1136,6 +1502,55 @@ mod tests {
         assert_eq!(join_rel("a", "/x/y.js").as_deref(), Some("x/y.js"));
         assert_eq!(package_name("@s/p/x"), "@s/p");
         assert_eq!(package_name("lodash/fp"), "lodash");
+    }
+
+    /// Imports after the old 2,000-entry cut still resolve, reach their module and give it a role.
+    #[test]
+    fn imports_past_two_thousand_still_reach_their_module() {
+        let mut source = (0..2000).map(|_| "require('./dep.js');\n").collect::<String>();
+        source.push_str("require('./late.js');\n");
+        let g = graph_of(vec![
+            ("package.json", r#"{"name":"imports","main":"main.js"}"#.into()),
+            ("main.js", source),
+            ("dep.js", String::new()),
+            ("late.js", String::new()),
+        ]);
+        let late = g.modules.iter().find(|m| m.path == "late.js").unwrap();
+        assert_eq!(late.role, "package");
+        assert!(g.edges.iter().any(|e| e.from == "module:main.js" && e.to == "module:late.js"), "{:?}", g.edges);
+        assert!(!g.limitations.iter().any(|(k, _)| k == "facts_truncated"));
+    }
+
+    /// A facts list cut at its per-file limit is named in the graph's limitations.
+    #[test]
+    fn truncated_fact_lists_are_disclosed() {
+        let mut source = (0..5000).map(|_| "require('./dep.js');\n").collect::<String>();
+        source.push_str("require('./lost.js');\n");
+        let g = graph_of(vec![
+            ("package.json", r#"{"name":"imports","main":"main.js"}"#.into()),
+            ("main.js", source),
+            ("dep.js", String::new()),
+            ("lost.js", String::new()),
+        ]);
+        let (_, message) = g.limitations.iter().find(|(k, _)| k == "facts_truncated").expect("facts_truncated limitation");
+        assert!(message.contains("imports"), "{message}");
+        assert!(!g.edges.iter().any(|e| e.from == "module:main.js" && e.to == "module:lost.js"));
+    }
+
+    /// A malformed application manifest is named in the limitations; a malformed vendor one stays quiet.
+    #[test]
+    fn malformed_package_json_is_reported_only_outside_node_modules() {
+        let app = graph_of(vec![("package.json", "{not json".into()), ("main.js", String::new())]);
+        let (_, message) = app.limitations.iter().find(|(k, _)| k == "package.json").expect("package.json limitation");
+        let parse_error = serde_json::from_slice::<serde_json::Value>(b"{not json").unwrap_err();
+        assert_eq!(message, &format!("package.json is not valid JSON: {parse_error}"));
+
+        let vendor = graph_of(vec![
+            ("package.json", r#"{"name":"app","main":"main.js"}"#.into()),
+            ("node_modules/dep/package.json", "{not json".into()),
+            ("main.js", String::new()),
+        ]);
+        assert!(!vendor.limitations.iter().any(|(k, _)| k == "package.json"), "{:?}", vendor.limitations);
     }
 
     #[test]
